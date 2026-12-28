@@ -39,6 +39,7 @@ signals:
     // 业务层事件（转发自 DeviceRegistry）
     void deviceOnline(const DeviceState &state);
     void deviceOffline(const QString &deviceId, const QString &reason);
+    void deviceUpdated(const DeviceState &state);
     void telemetryReceived(const TelemetryRecord &rec);
     void seqAnomaly(const QString &deviceId, const QString &kind, const QString &detail);
     void unknownDevice(const QString &deviceId);

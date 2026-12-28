@@ -29,14 +29,24 @@ void DeviceRegistry::emitCounts()
     emit countsChanged(m_onlineCount, m_devices.size());
 }
 
-void DeviceRegistry::markOnline(DeviceState &st)
+void DeviceRegistry::emitUpdated(const DeviceState &st, bool force)
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!force && now - m_lastUiEmit.value(st.deviceId, 0) < kUiUpdateIntervalMs)
+        return;
+    m_lastUiEmit.insert(st.deviceId, now);
+    emit deviceUpdated(st);
+}
+
+bool DeviceRegistry::markOnline(DeviceState &st)
 {
     if (st.online)
-        return;
+        return false;
     st.online = true;
     ++m_onlineCount;
     emit deviceOnline(st);
     emitCounts();
+    return true;
 }
 
 void DeviceRegistry::onHello(const QString &deviceId, const QString &peer,
@@ -59,7 +69,10 @@ void DeviceRegistry::onHello(const QString &deviceId, const QString &peer,
     st.lastSeenMs = now;
     st.lastSeq = -1;          // 新会话的序号从头开始，不据此判丢包
 
-    markOnline(st);
+    if (!markOnline(st)) {
+        // 设备本来就在线（同一会话重复 hello 或重连已被接管）：固件/传感器/对端可能变了，强制刷新一次
+        emitUpdated(st, true);
+    }
 }
 
 void DeviceRegistry::onHeartbeat(const QString &deviceId)
@@ -70,7 +83,8 @@ void DeviceRegistry::onHeartbeat(const QString &deviceId)
         return;
     }
     it->lastSeenMs = QDateTime::currentMSecsSinceEpoch();
-    markOnline(it.value());
+    if (!markOnline(it.value()))
+        emitUpdated(it.value(), false);
 }
 
 void DeviceRegistry::onTelemetry(const QString &deviceId, const TelemetryRecord &rec)
@@ -83,7 +97,7 @@ void DeviceRegistry::onTelemetry(const QString &deviceId, const TelemetryRecord 
 
     DeviceState &st = it.value();
     st.lastSeenMs = QDateTime::currentMSecsSinceEpoch();
-    markOnline(st);
+    const bool raised = markOnline(st); // 静默后收到遥测：先恢复在线
 
     // 序号连续性检查（仅 telemetry 参与丢包统计）
     if (rec.seq >= 0) {
@@ -108,6 +122,8 @@ void DeviceRegistry::onTelemetry(const QString &deviceId, const TelemetryRecord 
     }
 
     emit telemetryReceived(rec);
+    if (!raised)
+        emitUpdated(st, false);
 }
 
 void DeviceRegistry::onSessionClosed(const QString &deviceId, const QString &reason)

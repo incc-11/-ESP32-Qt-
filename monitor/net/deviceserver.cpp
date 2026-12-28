@@ -28,6 +28,7 @@ void DeviceServer::start(quint16 port)
         // 业务事件直接转发给界面层（跨线程自动排队）
         connect(m_registry, &DeviceRegistry::deviceOnline, this, &DeviceServer::deviceOnline);
         connect(m_registry, &DeviceRegistry::deviceOffline, this, &DeviceServer::deviceOffline);
+        connect(m_registry, &DeviceRegistry::deviceUpdated, this, &DeviceServer::deviceUpdated);
         connect(m_registry, &DeviceRegistry::telemetryReceived, this, &DeviceServer::telemetryReceived);
         connect(m_registry, &DeviceRegistry::seqAnomaly, this, &DeviceServer::seqAnomaly);
         connect(m_registry, &DeviceRegistry::unknownDevice, this, &DeviceServer::unknownDevice);

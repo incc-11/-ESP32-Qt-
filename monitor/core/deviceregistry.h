@@ -35,6 +35,8 @@ public slots:
 signals:
     void deviceOnline(const DeviceState &state);
     void deviceOffline(const QString &deviceId, const QString &reason);
+    // 在线状态下字段/活跃时间变化（新遥测、心跳、重复 hello）；按设备节流 1 s，供界面刷新"最后活跃"等列
+    void deviceUpdated(const DeviceState &state);
     void telemetryReceived(const TelemetryRecord &rec);
     // kind: "跳变" / "重复" / "乱序"
     void seqAnomaly(const QString &deviceId, const QString &kind, const QString &detail);
@@ -42,12 +44,16 @@ signals:
     void countsChanged(int online, int total);
 
 private:
-    void markOnline(DeviceState &st);
+    // 返回 true 表示本次调用完成了 离线->在线 的状态跃迁（已发出 deviceOnline）
+    bool markOnline(DeviceState &st);
+    void emitUpdated(const DeviceState &st, bool force);
     void emitCounts();
 
     static const int kHeartbeatTimeoutMs = 12000; // 12 s 内无任何有效报文判离线
+    static const int kUiUpdateIntervalMs = 1000;  // 活跃刷新节流间隔
 
     QHash<QString, DeviceState> m_devices;
+    QHash<QString, qint64> m_lastUiEmit; // device_id -> 上次 deviceUpdated 发出时刻
     QTimer *m_scanTimer = nullptr;
     int m_onlineCount = 0;
 };
