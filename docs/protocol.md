@@ -40,3 +40,16 @@
 - `telemetry` 的 `seq` 从 1 起始、每上报一条 +1，Qt 端据此判断丢包（跳变）/ 重复 / 乱序；`hello`、`heartbeat` 的 `seq` 不参与该统计；
 - `heartbeat` 的作用是保活：12 s 内收不到任何有效报文即判离线（`DeviceRegistry::heartbeatTimeoutMs()`），之后再收到有效报文会重新上线；
 - 连接断开立即判离线，原因记为"连接断开"。
+
+分帧实现（`common/linebuffer.h`）：`LineBuffer` 把字节流切成行，处理半包（无 `\n` 时继续等）、
+粘包（一次读到多行）、`\r\n`、单帧超 4096 字节（`tooLong` 标记，由调用方丢弃）与缓冲超 64 KB（清空）。
+监控端 `DeviceSession` 与模拟端 `NodeSim` 用的是同一份代码，两边分帧行为一致。
+
+设备侧（`Simulator`）对 `cmd` 的应答约定：
+
+| 命令 `name` | `params` | 成功应答 | 失败应答 |
+|---|---|---|---|
+| `set_sample_period` | `{"ms": 500}`，范围 100~10000 | `status:"ok", code:0, msg:"sample_period_ms=500"`，并立即切换上报周期 | 越界 → `status:"error", code:2` |
+| 其它 | — | — | `status:"error", code:1, msg:"未知命令：…"` |
+
+`ack` 的 `code`：0 成功、1 未知命令、2 参数越界（后续步骤新增命令时沿用此约定）。

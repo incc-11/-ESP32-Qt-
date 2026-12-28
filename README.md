@@ -3,7 +3,7 @@
 《Qt 应用程序开发》课程设计（2026 秋季）—— 题目 13：ESP32 多传感器采集与 Qt 实时监控终端。
 
 - `Monitor.exe`：Qt 桌面监控终端（本课程设计核心交付物）
-- `Simulator.exe`：设备模拟器，扮演多个虚拟 ESP32 节点（步骤 4 加入，与真实 ESP32 使用同一协议）
+- `Simulator.exe`：设备模拟器，扮演多个虚拟 ESP32 节点（与真实 ESP32 使用同一协议、同一个 `common/` 协议模块）
 
 ## 当前进度
 
@@ -12,7 +12,7 @@
 | 1 | subdirs 工程骨架 + 公共协议 `common/protocol` + Monitor 监听并打印收到的行 | ✅ 已完成 |
 | 2 | NetThread 接入（分帧→解析→结构化）+ 设备注册表 + 心跳超时判离线 | ✅ 已完成 |
 | 3 | 首页设备列表（Model/View + 排序 + 状态灯 + 离线原因） | ✅ 已完成 |
-| 4 | 设备模拟器 Simulator | 待做 |
+| 4 | 设备模拟器 Simulator（3 节点 + 故障注入 + cmd 应答） | ✅ 已完成 |
 | 5 | 实时数值卡片 + Qt Charts 曲线 | 待做 |
 | 6 | SQLite 入库 + 历史查询 + 导出 CSV | 待做 |
 | 7 | 采样配置下发与 ACK / 超时 | 待做 |
@@ -26,6 +26,7 @@
 qt_monitor.pro            顶层 subdirs 工程
 common/                   设备端与 Qt 端共用代码
   protocol.h / .cpp       NDJSON 消息解析与组包（Protocol::parseLine 等）
+  linebuffer.h            字节流 → 行的分帧缓冲（半包/超长/溢出规则），Monitor 与 Simulator 共用
   common.pri              被 Monitor.pro / Simulator.pro include
 docs/protocol.md          协议字段、示例、会话与序号约定
 docs/screenshots/         各步骤验收截图（步骤3：设备表在线/离线两张）
@@ -38,10 +39,16 @@ monitor/                  Qt 监控终端
   net/devicesession.h/.cpp    一条连接：按 '\n' 分帧（半包/粘包/超长保护）
   net/deviceserver.h/.cpp     QTcpServer + 解析分发 + 转发注册表事件
   model/devicetablemodel.h/.cpp  设备表模型（QAbstractTableModel）：7+1 列、状态灯、排序键、离线原因
-scripts/                  不用模拟器时的验证脚本
+simulator/                设备模拟器（独立子工程，产出 bin/Simulator.exe）
+  Simulator.pro
+  main.cpp                命令行参数解析（--host/--port/--nodes/--period/--start）
+  nodesim.h / .cpp        单个虚拟节点：连接/重连、数据生成、故障注入、cmd→ack
+  simwindow.h / .cpp      模拟器窗口：连接参数、节点表、故障注入按钮、日志
+scripts/                  验证脚本（不依赖模拟器 GUI）
   send_test.py            步骤1：发原始行
   session_test.py         步骤2：注册/遥测/序号异常/心跳超时
   table_test.py           步骤3：3 台设备在线→断连/心跳超时，验证设备表
+  fake_monitor.py         步骤4：假监控端，验证模拟器的 cmd→ack 与周期切换
 bin/                      可执行文件输出目录（已 gitignore）
 ```
 
@@ -87,6 +94,57 @@ mingw32-make SHELL=cmd.exe -j4
 ## 运行验证
 
 `Monitor.exe` 是 GUI 程序，qDebug 默认走调试输出；命令行里看日志加 `QT_ASSUME_STDERR_HAS_CONSOLE=1`，窗口日志区始终可见。
+
+## 设备模拟器（步骤4）
+
+`Simulator.exe` 与 `Monitor.exe` 同级输出到 `bin/`，本机双进程即可完整演示（无需 ESP32 开发板）：
+
+```bash
+./bin/Monitor.exe 9000
+./bin/Simulator.exe --host 127.0.0.1 --port 9000 --nodes 3 --period 1000 --start
+```
+
+不带参数直接双击也可以：在窗口里改主机/端口/节点数/上报周期，点「启动模拟」。`--start` 只是省去这一次点击。
+
+**三个虚拟节点的人设**（`SimWindow::makeProfile` → `NodeSim::Profile`）：
+
+| 设备 | 温度基线/幅值 | 特点 | 用途 |
+|---|---|---|---|
+| sim-01 | 24 ℃ / 2.0 | 正常设备 | 常规演示 |
+| sim-02 | 33.5 ℃ / 4.0 | 偏高，偶尔冲过 38 ℃ | 后续步骤的阈值告警 |
+| sim-03 | 21 ℃ / 1.5 | 每 60 s 主动断线一次 | 断线判定与自动重连 |
+| sim-04… | 按序号取不同基线 | 多节点扩展 | 演示多节点接入 |
+
+**数据生成**（`NodeSim::stepData`，不是纯 `rand()`）：温度 = 基线 + 周期 120 s 的缓慢正弦 + 阻尼随机游走（每步 ±0.3）；湿度跟随温度反向变化；光照按本机时间做 6:00–18:00 的昼夜正弦（夜间 0~50 lx）；CO₂ 在 600 附近游走，限幅 400~1200。每次周期推进 `m_phaseSec += periodMs/1000`，所以改采样周期后曲线快慢也跟着变。
+
+**连接与协议行为**：连接成功后先发 `hello`，随后按周期发 `telemetry`、每 5 s 发 `heartbeat`（`telemetry.seq` 从 1 连续递增；心跳单独计数，不进丢包统计）；断开/连接失败 3 s 后自动重连（可勾选关闭）；重连后序号从 1 重新开始。收到 `cmd` 后立即回 `ack`：
+
+- `set_sample_period {ms}`：100~10000 合法 → `ack status=ok, msg=sample_period_ms=500`，并**真的**把上报定时器改成新周期；越界 → `error, code=2`；
+- 其它命令名 → `error, code=1, msg=未知命令：…`。
+
+**故障注入**（按钮作用于表格中选中的节点，都是"下一次上报生效"）：
+
+| 按钮 | 设备端行为 | 监控端应有反应 |
+|---|---|---|
+| 非法 JSON | 发一行缺右括号的 `telemetry` | `[bad] JSON 解析失败…`，设备仍在线 |
+| 半包拆发 | 一帧拆两段写，间隔 300 ms | 拼接后正常 `[data]`，不产生非法帧 |
+| 重复 seq | 复用上一个 `telemetry.seq` | `[warn] 序号重复 …` |
+| 立即断线 | `abort()` 当前连接 | `[offline] 连接断开`，3 s 后 `[online]` |
+| 暂停遥测 | 停发 `telemetry`（心跳照发） | 仍在线，数值不再更新 |
+| 暂停心跳 | 停发 `heartbeat` | 12 s 后 `[offline] 心跳超时…`，恢复后自动 `[online]` |
+
+### 步骤4 验证（当前）
+
+1. 启动 Monitor 与 Simulator（见上），Monitor 设备表出现 3 行绿色"在线"，日志持续滚动 `[data] sim-0x seq=…`，状态栏 `连接 3 ｜ 在线 3/3`。
+2. 依次点击故障注入按钮，对应日志见上表；实测记录：
+   - 非法 JSON → `[bad] … JSON 解析失败：invalid termination by number（偏移 63）`
+   - 半包拆发 → 无 `[bad]`，`[data] sim-01 seq=38/39` 正常
+   - 重复 seq → `[warn] 序号重复 sim-01：seq=39 重复上报`
+   - 立即断线 → `[offline] sim-01 原因：连接断开` → 3 s 后 `[online] sim-01 peer=127.0.0.1:49995`
+   - 暂停遥测 + 暂停心跳 → 14 s 后 `[offline] sim-01 原因：心跳超时（12000 ms 内无任何有效报文）` → 恢复心跳 → `[online]` → 恢复遥测 → 数据续传
+3. 不经过 Monitor 验证 `cmd`：`python scripts/fake_monitor.py 16`（先用 `taskkill /IM Monitor.exe` 停掉监控端，模拟器会每 3 s 重试接入）。实测：`ack c-test-1 ok 0 sample_period_ms=500`、`ack c-test-2 error 1 未知命令：no_such_cmd`，且 sim-01 的遥测间隔从 `1.0 s` 变为 `0.5 s`。
+
+界面截图：`docs/screenshots/step4_simulator.png`、`docs/screenshots/step4_monitor_with_simulator.png`。
 
 ### 界面布局（步骤3）
 
