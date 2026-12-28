@@ -32,3 +32,11 @@
 - 非 JSON、顶层非对象、缺 `type`/`device_id`、未知 `type` → 非法帧，计入统计并丢弃；
 - `telemetry` 必须有 `payload` 对象；`cmd` 必须有 `cmd_id` 与 `name`；`ack` 必须有 `cmd_id` 与 `status`；
 - `hello` 若带 `sensors` 必须是数组。
+
+会话与序号约定（由 `DeviceServer` / `DeviceRegistry` 实现）：
+
+- 连接建立后第一条 **必须** 是 `hello`，用 `device_id` 绑定该连接；之后报文里的 `device_id` 必须与绑定的相同，否则丢弃并报错；
+- 同一条连接不允许 hello 两个不同的 `device_id`；同一个 `device_id` 的新连接会接管旧连接（旧连接被关闭，日志提示"被新连接替换"）；
+- `telemetry` 的 `seq` 从 1 起始、每上报一条 +1，Qt 端据此判断丢包（跳变）/ 重复 / 乱序；`hello`、`heartbeat` 的 `seq` 不参与该统计；
+- `heartbeat` 的作用是保活：12 s 内收不到任何有效报文即判离线（`DeviceRegistry::heartbeatTimeoutMs()`），之后再收到有效报文会重新上线；
+- 连接断开立即判离线，原因记为"连接断开"。

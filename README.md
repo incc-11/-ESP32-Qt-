@@ -10,7 +10,7 @@
 | 步骤 | 内容 | 状态 |
 |---|---|---|
 | 1 | subdirs 工程骨架 + 公共协议 `common/protocol` + Monitor 监听并打印收到的行 | ✅ 已完成 |
-| 2 | 分帧解析（NetThread）+ 设备注册与心跳超时 | 待做 |
+| 2 | NetThread 接入（分帧→解析→结构化）+ 设备注册表 + 心跳超时判离线 | ✅ 已完成 |
 | 3 | 首页设备列表（Model/View） | 待做 |
 | 4 | 设备模拟器 Simulator | 待做 |
 | 5 | 实时数值卡片 + Qt Charts 曲线 | 待做 |
@@ -27,15 +27,35 @@ qt_monitor.pro            顶层 subdirs 工程
 common/                   设备端与 Qt 端共用代码
   protocol.h / .cpp       NDJSON 消息解析与组包（Protocol::parseLine 等）
   common.pri              被 Monitor.pro / Simulator.pro include
-docs/protocol.md          协议字段与示例
+docs/protocol.md          协议字段、示例、会话与序号约定
 monitor/                  Qt 监控终端
   Monitor.pro
   main.cpp
-  mainwindow.h / .cpp     步骤1：监听 + qDebug 打印
-  net/tcplinereceiver.h/.cpp   最小 TCP 行接收器（按 '\n' 分帧）
-scripts/send_test.py     不用模拟器时的验证脚本
+  mainwindow.h / .cpp     日志窗口：把网络线程的事件写到界面
+  core/types.h            DeviceState / TelemetryRecord（跨线程传递的结构体）
+  core/deviceregistry.h/.cpp  设备注册表：在线状态、lastSeen、心跳超时、seq 连续性
+  net/devicesession.h/.cpp    一条连接：按 '\n' 分帧（半包/粘包/超长保护）
+  net/deviceserver.h/.cpp     QTcpServer + 解析分发 + 转发注册表事件
+scripts/                  不用模拟器时的验证脚本
+  send_test.py            步骤1：发原始行
+  session_test.py         步骤2：注册/遥测/序号异常/心跳超时
 bin/                      可执行文件输出目录（已 gitignore）
 ```
+
+## 线程与分层
+
+```
+主线程（UI）                     NetThread（QThread）
+MainWindow  <── queued signals ──  DeviceServer
+ 日志窗口                           ├─ QTcpServer
+                                    ├─ DeviceSession × N  (分帧)
+                                    └─ DeviceRegistry     (在线状态/心跳扫描/seq)
+                                          ↑ 解析后的 TelemetryRecord / 事件
+```
+
+- 网络线程里只做"收字节 → 分帧 → 解析 → 更新状态 → 发信号"，不碰任何控件；
+- 跨线程的结构体（`DeviceState`、`TelemetryRecord`）在 `DeviceRegistry`/`DeviceServer` 构造时用 `qRegisterMetaType` 注册；
+- 退出时 `MainWindow` 用 `BlockingQueuedConnection` 调 `DeviceServer::shutdown()`，再 `quit()/wait()` 回收线程。
 
 ## 构建环境
 
@@ -61,45 +81,46 @@ mingw32-make SHELL=cmd.exe -j4
 > 如果用户名是中文且出现 `Cannot find file: C:\Users\???\...`，是 qmake 写 Makefile 时把中文路径转成了 `?`。
 > 用 `subst` 映射一个纯英文盘符再构建即可：`subst T: "C:\Users\<用户名>\Desktop\QT\ESP32-Qt-Monitor"`，然后 `cd /t` 构建。
 
-## 运行步骤1 验证
+## 运行验证
 
-1. 启动监听（默认端口 9000，可传参改端口）：
+`Monitor.exe` 是 GUI 程序，qDebug 默认走调试输出；命令行里看日志加 `QT_ASSUME_STDERR_HAS_CONSOLE=1`，窗口日志区始终可见。
 
-   ```bash
-   ./bin/Monitor.exe 9000
-   ```
+### 步骤2：注册 / 遥测 / 序号异常 / 离线（当前）
 
-   窗口日志区出现 `✓ 已监听 0.0.0.0:9000，等待设备连接…`（同时 qDebug 输出 `[listen] ...`）。
+```bash
+./bin/Monitor.exe 9000
+python scripts/session_test.py 9000 normal    # hello + 3 条遥测 + 心跳 + seq 跳变/重复 + 断开
+python scripts/session_test.py 9000 noreg     # 未 hello 直接发遥测 → 非法
+python scripts/session_test.py 9000 silent    # hello 后静默 15 s → 心跳超时离线 → 心跳恢复
+```
 
-2. 另开一个终端，用 `python -c` 发一条 JSON（三个传感器的一条遥测）：
+预期日志（节选）：
 
-   ```bash
-   python -c "
-   import socket, json, time
-   s = socket.create_connection(('127.0.0.1', 9000))
-   msg = {'type':'telemetry','device_id':'py-test-01','seq':2,'ts':int(time.time()),'payload':{'temp':25.3,'humi':48.2,'light':320}}
-   s.sendall((json.dumps(msg) + '\n').encode())
-   time.sleep(0.3); s.close()
-   "
-   ```
+```
+[listen] 已监听 0.0.0.0:9000（NetThread），等待设备连接…
+→ 设备接入 127.0.0.1:48112（等待 hello 注册）
+[rx] 127.0.0.1:48112 | {"type": "hello", "device_id": "py-test-01", ...}
+[online] py-test-01  peer=127.0.0.1:48112  fw=1.0  sensors=[temp,humi,light]
+[data] py-test-01  seq=1  temp=25.1 humi=48.2 light=320
+[warn] 序号跳变 py-test-01：期望 4，实际 7，可能丢失 3 条
+[warn] 序号重复 py-test-01：seq=7 重复上报
+[offline] py-test-01  原因：连接断开
+[offline] py-silent-01  原因：心跳超时（12000 ms 内无任何有效报文）
+```
 
-   或一次发 3 条合法 + 2 条非法报文：`python scripts/send_test.py`
+状态栏实时显示：`监听 :9000 ｜ 连接 2 ｜ 在线 1/3 ｜ 帧 12 ｜ 非法 1`。
 
-3. Monitor 应输出（qDebug，窗口内同样显示）：
+### 步骤1：原始行验证（保留）
 
-   ```
-   [conn] 设备接入 127.0.0.1:28479
-   [rx] 127.0.0.1:28479 | {"type": "telemetry", "device_id": "py-test-01", ...}
-        [ok] type=telemetry device_id=py-test-01 seq=2
-   [conn] 设备断开 127.0.0.1:28479
-   ```
+```bash
+./bin/Monitor.exe 9000
+python scripts/send_test.py                  # 或 python -c 发一条 JSON，见 docs/protocol.md
+```
 
-   非法帧会打印 `[bad] telemetry 缺少 payload 对象`、`[bad] JSON 解析失败：...`，并计入状态栏的"非法帧"计数。
-
-> 说明：`Monitor.exe` 是 GUI 程序，qDebug 在 Windows 上默认走调试输出，不一定出现在控制台。
-> 命令行里要看输出可加环境变量 `QT_ASSUME_STDERR_HAS_CONSOLE=1`；窗口内日志区始终可见。
+`send_test.py` 先发 `hello` 再发 `telemetry`/`heartbeat`，在步骤2 里会全部通过；它额外发的 2 条非法帧会打印 `[bad]`。
 
 ## 协议
 
 见 `docs/protocol.md`。要点：一行一个 JSON，`\n` 分帧，`type` + `device_id` 必填，
-`telemetry` 带 `payload`，`cmd`/`ack` 用 `cmd_id` 配对。
+`telemetry` 带 `payload`，`cmd`/`ack` 用 `cmd_id` 配对；连接后续报文必须 `device_id` 与 `hello` 一致；
+`telemetry.seq` 逐条 +1 用于丢包统计，12 s 无任何有效报文判离线。
