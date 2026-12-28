@@ -7,16 +7,22 @@
 
 class QLabel;
 class QPlainTextEdit;
+class QSortFilterProxyModel;
+class QTableView;
 class QThread;
 class DeviceServer;
+class DeviceTableModel;
 
-// 步骤2 主窗口：仍是日志窗口，但日志来自 NetThread 的解析结果与设备注册事件
+// 主窗口：上半部分为设备表（Model/View），下半部分为通信日志（步骤2 的验证窗口保留）
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
 public:
     explicit MainWindow(quint16 port, QWidget *parent = nullptr);
     ~MainWindow() override;
+
+    // 当前选中的设备（表格经过代理排序后要映射回源模型），无选中时返回空串
+    QString currentDeviceId() const;
 
 private slots:
     void onListening(quint16 port);
@@ -27,6 +33,7 @@ private slots:
     void onBadFrame(const QString &peer, const QString &reason);
     void onDeviceOnline(const DeviceState &state);
     void onDeviceOffline(const QString &deviceId, const QString &reason);
+    void onDeviceUpdated(const DeviceState &state);
     void onTelemetry(const TelemetryRecord &rec);
     void onSeqAnomaly(const QString &deviceId, const QString &kind, const QString &detail);
     void onUnknownDevice(const QString &deviceId);
@@ -34,6 +41,7 @@ private slots:
     void onNote(const QString &text);
 
 private:
+    void buildUi();
     void logLine(const QString &text);
     void refreshStatus();
 
@@ -41,6 +49,10 @@ private:
     DeviceServer *m_server = nullptr;
     QPlainTextEdit *m_log = nullptr;
     QLabel *m_status = nullptr;
+    QLabel *m_summary = nullptr;
+    QTableView *m_table = nullptr;
+    DeviceTableModel *m_model = nullptr;
+    QSortFilterProxyModel *m_proxy = nullptr;
 
     quint16 m_port = 0;
     int m_peers = 0;
