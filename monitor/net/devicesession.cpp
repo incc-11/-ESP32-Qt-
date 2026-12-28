@@ -38,28 +38,20 @@ void DeviceSession::closeSession()
 
 void DeviceSession::onReadyRead()
 {
-    m_buf.append(m_socket->readAll());
-
     // 对端只发数据不发换行时防止内存无限增长
-    if (m_buf.size() > Protocol::kMaxBufferBytes) {
-        m_buf.clear();
+    if (!m_buf.append(m_socket->readAll())) {
         emit badFrame(QStringLiteral("接收缓冲超过 %1 字节且没有换行符，已丢弃")
                           .arg(Protocol::kMaxBufferBytes));
         return;
     }
 
     // TCP 是字节流：一次 readyRead 可能包含半条、一条或多条消息，必须按 '\n' 循环切分
-    int pos = -1;
-    while ((pos = m_buf.indexOf(Protocol::kLineEnd)) >= 0) {
-        QByteArray line = m_buf.left(pos);
-        m_buf.remove(0, pos + 1);
-
-        if (line.endsWith('\r'))
-            line.chop(1);
+    QByteArray line;
+    bool tooLong = false;
+    while (m_buf.nextLine(&line, &tooLong)) {
         if (line.trimmed().isEmpty())
             continue;
-
-        if (line.size() > Protocol::kMaxFrameBytes) {
+        if (tooLong) {
             emit badFrame(QStringLiteral("帧超长：%1 字节（上限 %2），已丢弃")
                               .arg(line.size()).arg(Protocol::kMaxFrameBytes));
             continue;

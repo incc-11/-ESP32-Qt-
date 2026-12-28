@@ -6,6 +6,8 @@
 #include <QString>
 #include <QTcpSocket>
 
+#include "linebuffer.h"
+
 // 一条设备连接：只负责传输层——按 '\n' 分帧（处理半包/粘包），把完整的一行交给上层解析。
 // 对象与 QTcpSocket 都在 NetThread 中创建和使用。
 class DeviceSession : public QObject
@@ -32,7 +34,7 @@ private slots:
 
 private:
     QTcpSocket *m_socket = nullptr;
-    QByteArray m_buf;          // 该连接的接收缓冲（半包残留）
+    LineBuffer m_buf;          // 该连接的接收缓冲（分帧规则见 common/linebuffer.h）
     QString m_deviceId;        // hello 之后才有值
     bool m_closedNotified = false;
 };
