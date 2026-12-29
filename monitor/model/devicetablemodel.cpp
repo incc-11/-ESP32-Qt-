@@ -199,6 +199,13 @@ DeviceState DeviceTableModel::stateAt(int row) const
     return m_rows.at(row).state;
 }
 
+QString DeviceTableModel::offlineReasonAt(int row) const
+{
+    if (row < 0 || row >= m_rows.size())
+        return QString();
+    return m_rows.at(row).offlineReason;
+}
+
 void DeviceTableModel::applyState(const DeviceState &state)
 {
     const int idx = rowOf(state.deviceId);

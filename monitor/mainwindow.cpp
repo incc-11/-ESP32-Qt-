@@ -1,11 +1,14 @@
 #include "mainwindow.h"
+#include "core/telemetrystore.h"
 #include "model/devicetablemodel.h"
 #include "net/deviceserver.h"
+#include "ui/telemetrypanel.h"
 
 #include <QDebug>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -55,7 +58,7 @@ MainWindow::MainWindow(quint16 port, QWidget *parent)
     , m_port(port)
 {
     setWindowTitle(QStringLiteral("ESP32 多传感器监控终端 — Monitor"));
-    resize(1120, 720);
+    resize(1440, 900);
 
     buildUi();
 
@@ -102,7 +105,13 @@ MainWindow::~MainWindow()
 
 void MainWindow::buildUi()
 {
-    // ---- 上半部分：设备表 ----
+    // ---- 数据层：遥测历史缓冲（主线程；NetThread 的 telemetryReceived 经队列连接写进来） ----
+    m_store = new TelemetryStore(this);
+
+    // ---- 顶部：实时监控面板（4 卡片 + 4 曲线），跟随表格选中行 ----
+    m_panel = new TelemetryPanel(m_store, this);
+
+    // ---- 下半部分左侧：设备表 ----
     m_model = new DeviceTableModel(this);
 
     m_proxy = new QSortFilterProxyModel(this);
@@ -124,23 +133,27 @@ void MainWindow::buildUi()
     m_table->verticalHeader()->setDefaultSectionSize(30);
     m_table->horizontalHeader()->setHighlightSections(false);
     m_table->horizontalHeader()->setStretchLastSection(true);
-    m_table->setColumnWidth(DeviceTableModel::ColStatus, 84);
-    m_table->setColumnWidth(DeviceTableModel::ColDeviceId, 130);
-    m_table->setColumnWidth(DeviceTableModel::ColFw, 70);
-    m_table->setColumnWidth(DeviceTableModel::ColSensors, 200);
-    m_table->setColumnWidth(DeviceTableModel::ColPeer, 170);
-    m_table->setColumnWidth(DeviceTableModel::ColLastSeq, 90);
-    m_table->setColumnWidth(DeviceTableModel::ColLastSeen, 100);
-    m_table->setColumnWidth(DeviceTableModel::ColNote, 220);
+    m_table->setColumnWidth(DeviceTableModel::ColStatus, 78);
+    m_table->setColumnWidth(DeviceTableModel::ColDeviceId, 112);
+    m_table->setColumnWidth(DeviceTableModel::ColFw, 54);
+    m_table->setColumnWidth(DeviceTableModel::ColSensors, 140);
+    m_table->setColumnWidth(DeviceTableModel::ColPeer, 140);
+    m_table->setColumnWidth(DeviceTableModel::ColLastSeq, 78);
+    m_table->setColumnWidth(DeviceTableModel::ColLastSeen, 82);
+    m_table->setColumnWidth(DeviceTableModel::ColNote, 180);
     // 默认按设备 ID 升序；用视图的 sortByColumn 才会在表头显示排序箭头
     m_table->sortByColumn(DeviceTableModel::ColDeviceId, Qt::AscendingOrder);
+
+    // 选中行变化 -> 切换上方面板的设备
+    connect(m_table->selectionModel(), &QItemSelectionModel::currentRowChanged,
+            this, &MainWindow::onCurrentDeviceChanged);
 
     m_summary = new QLabel(this);
     m_summary->setObjectName(QStringLiteral("summaryLabel"));
 
     QLabel *title = new QLabel(QStringLiteral("设备列表"), this);
     title->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 600;"));
-    QLabel *hint = new QLabel(QStringLiteral("点击表头可排序 · 状态灯：绿色在线 / 灰色离线 · 悬停单元格看详情"), this);
+    QLabel *hint = new QLabel(QStringLiteral("点击表头排序 · 选中一行即切换上方实时监控 · 绿=在线 / 灰=离线"), this);
     hint->setObjectName(QStringLiteral("hintLabel"));
 
     QHBoxLayout *headerRow = new QHBoxLayout;
@@ -153,38 +166,51 @@ void MainWindow::buildUi()
 
     QWidget *tablePanel = new QWidget(this);
     QVBoxLayout *tableLayout = new QVBoxLayout(tablePanel);
-    tableLayout->setContentsMargins(10, 8, 10, 6);
+    tableLayout->setContentsMargins(10, 8, 10, 8);
     tableLayout->setSpacing(6);
     tableLayout->addLayout(headerRow);
     tableLayout->addWidget(m_table, 1);
 
-    // ---- 下半部分：通信日志（步骤2 的日志窗口保留，便于对照原始报文） ----
+    // ---- 下半部分右侧：通信日志（步骤2 的日志窗口保留，便于对照原始报文） ----
     m_log = new QPlainTextEdit(this);
     m_log->setReadOnly(true);
     m_log->setMaximumBlockCount(3000);
+    m_log->setLineWrapMode(QPlainTextEdit::NoWrap); // 报文一行一条，折行会看花
     m_log->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 
     QWidget *logPanel = new QWidget(this);
     QVBoxLayout *logLayout = new QVBoxLayout(logPanel);
-    logLayout->setContentsMargins(10, 4, 10, 8);
+    logLayout->setContentsMargins(10, 8, 10, 8);
     logLayout->setSpacing(6);
     QLabel *logTitle = new QLabel(QStringLiteral("通信日志"), logPanel);
     logTitle->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 600;"));
     logLayout->addWidget(logTitle);
     logLayout->addWidget(m_log, 1);
 
+    QSplitter *bottomSplitter = new QSplitter(Qt::Horizontal, this);
+    bottomSplitter->addWidget(tablePanel);
+    bottomSplitter->addWidget(logPanel);
+    bottomSplitter->setStretchFactor(0, 3);
+    bottomSplitter->setStretchFactor(1, 2);
+    bottomSplitter->setChildrenCollapsible(false);
+    bottomSplitter->setSizes(QList<int>() << 840 << 560);
+
     QSplitter *splitter = new QSplitter(Qt::Vertical, this);
-    splitter->addWidget(tablePanel);
-    splitter->addWidget(logPanel);
-    splitter->setStretchFactor(0, 3);
-    splitter->setStretchFactor(1, 2);
+    splitter->addWidget(m_panel);
+    splitter->addWidget(bottomSplitter);
+    splitter->setStretchFactor(0, 5);
+    splitter->setStretchFactor(1, 4);
     splitter->setChildrenCollapsible(false);
+    splitter->setSizes(QList<int>() << 450 << 400);
     setCentralWidget(splitter);
 
     // 全局少量样式：只给提示文字降调，避免在浅色主题下看不清
     setStyleSheet(QStringLiteral(
         "QLabel#hintLabel, QLabel#summaryLabel { color: #6b7280; }"
-        "QLabel#summaryLabel { padding: 2px 8px; border: 1px solid #3a3f4b; border-radius: 4px; }"));
+        "QLabel#summaryLabel { padding: 2px 8px; border: 1px solid #d1d5db; border-radius: 4px; }"
+        // 选中行明显上色：这样一眼能看出上方曲线属于哪台设备
+        "QTableView { selection-background-color: #dbeafe; selection-color: #111827; }"
+        "QTableView::item:selected { background: #dbeafe; color: #111827; }"));
 
     m_status = new QLabel(this);
     statusBar()->addPermanentWidget(m_status);
@@ -251,8 +277,9 @@ void MainWindow::onDeviceOnline(const DeviceState &state)
 {
     const bool firstRow = (m_model->rowCount() == 0);
     m_model->applyState(state);
+    m_panel->setDeviceOnline(state.deviceId, true);
 
-    // 第一台设备上线后自动选中，后续步骤的详情/曲线可以直接跟随选中行
+    // 第一台设备上线后自动选中，监控面板随之显示这台设备
     if (firstRow && m_table->selectionModel() && !m_table->selectionModel()->hasSelection()) {
         if (m_proxy->rowCount() > 0)
             m_table->selectRow(0);
@@ -266,6 +293,7 @@ void MainWindow::onDeviceOnline(const DeviceState &state)
 void MainWindow::onDeviceOffline(const QString &deviceId, const QString &reason)
 {
     m_model->setOffline(deviceId, reason);
+    m_panel->setDeviceOnline(deviceId, false, reason);
     logLine(QStringLiteral("[offline] %1  原因：%2").arg(deviceId, reason));
 }
 
@@ -277,6 +305,8 @@ void MainWindow::onDeviceUpdated(const DeviceState &state)
 
 void MainWindow::onTelemetry(const TelemetryRecord &rec)
 {
+    // 先进历史缓冲（供曲线/卡片 200 ms 轮询），再写日志
+    m_store->addRecord(rec);
     logLine(QStringLiteral("[data] %1  seq=%2  %3")
                 .arg(rec.deviceId).arg(rec.seq).arg(formatPayload(rec.payload)));
 }
@@ -302,6 +332,19 @@ void MainWindow::onCountsChanged(int online, int total)
 void MainWindow::onNote(const QString &text)
 {
     logLine(QStringLiteral("[note] %1").arg(text));
+}
+
+void MainWindow::onCurrentDeviceChanged(const QModelIndex &current, const QModelIndex &previous)
+{
+    Q_UNUSED(previous);
+    if (!current.isValid()) {
+        m_panel->setDevice(QString(), false);
+        return;
+    }
+    const QModelIndex src = m_proxy->mapToSource(current);
+    const DeviceState st = m_model->stateAt(src.row());
+    const QString reason = st.online ? QString() : m_model->offlineReasonAt(src.row());
+    m_panel->setDevice(st.deviceId, st.online, reason);
 }
 
 void MainWindow::refreshStatus()

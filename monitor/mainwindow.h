@@ -2,6 +2,7 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
+#include <QModelIndex>
 
 #include "core/types.h"
 
@@ -12,8 +13,12 @@ class QTableView;
 class QThread;
 class DeviceServer;
 class DeviceTableModel;
+class TelemetryPanel;
+class TelemetryStore;
 
-// 主窗口：上半部分为设备表（Model/View），下半部分为通信日志（步骤2 的验证窗口保留）
+// 主窗口（步骤5 布局）：
+//   上：实时监控面板（4 数值卡片 + 4 张 QChart 曲线，跟随设备表选中行）
+//   下：左 = 设备表（Model/View + 排序 + 状态灯），右 = 通信日志（对照原始报文）
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -39,6 +44,7 @@ private slots:
     void onUnknownDevice(const QString &deviceId);
     void onCountsChanged(int online, int total);
     void onNote(const QString &text);
+    void onCurrentDeviceChanged(const QModelIndex &current, const QModelIndex &previous);
 
 private:
     void buildUi();
@@ -53,6 +59,8 @@ private:
     QTableView *m_table = nullptr;
     DeviceTableModel *m_model = nullptr;
     QSortFilterProxyModel *m_proxy = nullptr;
+    TelemetryStore *m_store = nullptr;
+    TelemetryPanel *m_panel = nullptr;
 
     quint16 m_port = 0;
     int m_peers = 0;

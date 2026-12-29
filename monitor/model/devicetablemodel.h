@@ -50,6 +50,7 @@ public:
     int rowOf(const QString &deviceId) const;
     QString deviceIdAt(int row) const;
     DeviceState stateAt(int row) const;
+    QString offlineReasonAt(int row) const;
 
 private:
     struct Row {
