@@ -9,21 +9,26 @@
 class QLabel;
 class QPlainTextEdit;
 class QSortFilterProxyModel;
+class QTabWidget;
 class QTableView;
 class QThread;
 class DeviceServer;
 class DeviceTableModel;
+class HistoryPage;
+class Storage;
 class TelemetryPanel;
 class TelemetryStore;
 
-// 主窗口（步骤5 布局）：
-//   上：实时监控面板（4 数值卡片 + 4 张 QChart 曲线，跟随设备表选中行）
-//   下：左 = 设备表（Model/View + 排序 + 状态灯），右 = 通信日志（对照原始报文）
+// 主窗口（步骤6 布局）：
+//   顶部 QTabWidget：
+//     - 实时监控：上 = 实时监控面板（4 卡片 + 4 曲线），下 = 设备表 | 通信日志
+//     - 历史数据：SQLite 历史查询（设备/时间筛选 + 导出 CSV）
+//   状态栏右侧：SQLite 状态灯（SQLite OK · N 条）+ 监听/帧统计；标题栏在开库成功后追加 "SQLite OK"
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
 public:
-    explicit MainWindow(quint16 port, QWidget *parent = nullptr);
+    explicit MainWindow(quint16 port, const QString &dbPath, QWidget *parent = nullptr);
     ~MainWindow() override;
 
     // 当前选中的设备（表格经过代理排序后要映射回源模型），无选中时返回空串
@@ -45,6 +50,11 @@ private slots:
     void onCountsChanged(int online, int total);
     void onNote(const QString &text);
     void onCurrentDeviceChanged(const QModelIndex &current, const QModelIndex &previous);
+    void onStorageOpened(bool ok, const QString &dbPath, const QString &error,
+                         qint64 totalRows, const QStringList &devices);
+    void onStorageTotal(qint64 totalRows);
+    void onStorageError(const QString &message);
+    void onExportFinished(bool ok, const QString &path, const QString &detail);
 
 private:
     void buildUi();
@@ -56,12 +66,17 @@ private:
     QPlainTextEdit *m_log = nullptr;
     QLabel *m_status = nullptr;
     QLabel *m_summary = nullptr;
+    QLabel *m_dbLabel = nullptr;
+    QTabWidget *m_tabs = nullptr;
     QTableView *m_table = nullptr;
     DeviceTableModel *m_model = nullptr;
     QSortFilterProxyModel *m_proxy = nullptr;
     TelemetryStore *m_store = nullptr;
     TelemetryPanel *m_panel = nullptr;
+    Storage *m_storage = nullptr;
+    HistoryPage *m_history = nullptr;
 
+    QString m_dbPath;
     quint16 m_port = 0;
     int m_peers = 0;
     int m_online = 0;

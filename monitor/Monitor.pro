@@ -1,4 +1,4 @@
-QT += core gui widgets network charts
+QT += core gui widgets network charts sql
 
 TEMPLATE = app
 TARGET = Monitor
@@ -9,26 +9,34 @@ greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
 # 公共协议（common/protocol.h/.cpp）
 include(../common/common.pri)
 
-INCLUDEPATH += $$PWD $$PWD/net $$PWD/core $$PWD/model $$PWD/ui
+INCLUDEPATH += $$PWD $$PWD/net $$PWD/core $$PWD/model $$PWD/ui $$PWD/db
 
 HEADERS += \
     mainwindow.h \
     core/types.h \
     core/deviceregistry.h \
+    core/storage.h \
     core/telemetrystore.h \
+    db/storageworker.h \
     net/deviceserver.h \
     net/devicesession.h \
     model/devicetablemodel.h \
+    model/historytablemodel.h \
+    ui/historypage.h \
     ui/telemetrypanel.h
 
 SOURCES += \
     main.cpp \
     mainwindow.cpp \
     core/deviceregistry.cpp \
+    core/storage.cpp \
     core/telemetrystore.cpp \
+    db/storageworker.cpp \
     net/deviceserver.cpp \
     net/devicesession.cpp \
     model/devicetablemodel.cpp \
+    model/historytablemodel.cpp \
+    ui/historypage.cpp \
     ui/telemetrypanel.cpp
 
 # 可执行文件统一输出到 <工程根>/bin

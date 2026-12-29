@@ -1,10 +1,13 @@
 #include "mainwindow.h"
+#include "core/storage.h"
 #include "core/telemetrystore.h"
 #include "model/devicetablemodel.h"
 #include "net/deviceserver.h"
+#include "ui/historypage.h"
 #include "ui/telemetrypanel.h"
 
 #include <QDebug>
+#include <QDir>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -13,10 +16,12 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QLabel>
+#include <QLocale>
 #include <QPlainTextEdit>
 #include <QSortFilterProxyModel>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QTableView>
 #include <QThread>
 #include <QTime>
@@ -53,12 +58,16 @@ static QString formatPayload(const QJsonObject &o)
     return parts.join(QLatin1Char(' '));
 }
 
-MainWindow::MainWindow(quint16 port, QWidget *parent)
+MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
     : QMainWindow(parent)
+    , m_dbPath(dbPath)
     , m_port(port)
 {
     setWindowTitle(QStringLiteral("ESP32 多传感器监控终端 — Monitor"));
     resize(1440, 900);
+
+    // 存储门面要在 buildUi 之前建好：历史页拿它发查询/接结果，主窗口接开库与进度信号
+    m_storage = new Storage(this);
 
     buildUi();
 
@@ -88,6 +97,12 @@ MainWindow::MainWindow(quint16 port, QWidget *parent)
     connect(m_netThread, &QThread::started, m_server, [this, port] { m_server->start(port); });
     m_netThread->start();
 
+    // ---- 存储线程：DBThread 里打开 SQLite；随后遥测经 Storage 合批入库 ----
+    connect(m_storage, &Storage::opened, this, &MainWindow::onStorageOpened);
+    connect(m_storage, &Storage::totalChanged, this, &MainWindow::onStorageTotal);
+    connect(m_storage, &Storage::errorOccurred, this, &MainWindow::onStorageError);
+    m_storage->start(dbPath);
+
     refreshStatus();
 }
 
@@ -101,6 +116,10 @@ MainWindow::~MainWindow()
     }
     delete m_server; // 线程已退出，安全释放（其子对象 QTcpServer/DeviceRegistry 一并释放）
     m_server = nullptr;
+
+    // 网络线程已停，不会再有新遥测进来：把缓冲里剩下的写库、关库、回收 DBThread
+    if (m_storage)
+        m_storage->shutdown();
 }
 
 void MainWindow::buildUi()
@@ -202,15 +221,46 @@ void MainWindow::buildUi()
     splitter->setStretchFactor(1, 4);
     splitter->setChildrenCollapsible(false);
     splitter->setSizes(QList<int>() << 450 << 400);
-    setCentralWidget(splitter);
+
+    // ---- 历史数据页（步骤6：SQLite 历史查询 + 导出 CSV） ----
+    m_history = new HistoryPage(m_storage, this);
+    connect(m_history, &HistoryPage::exportFinished, this, &MainWindow::onExportFinished);
+
+    // ---- 顶部标签：实时监控 / 历史数据（后续步骤的设备页、告警、日志页继续加 tab） ----
+    m_tabs = new QTabWidget(this);
+    m_tabs->setObjectName(QStringLiteral("mainTabs"));
+    m_tabs->setDocumentMode(true);
+    m_tabs->addTab(splitter, QStringLiteral("实时监控"));
+    m_tabs->addTab(m_history, QStringLiteral("历史数据"));
+    setCentralWidget(m_tabs);
+    // 切到历史页时按"现在"重算相对时间窗并刷新（实时页不需要处理）
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
+        if (m_tabs->widget(index) == m_history)
+            m_history->refreshNow();
+    });
 
     // 全局少量样式：只给提示文字降调，避免在浅色主题下看不清
     setStyleSheet(QStringLiteral(
-        "QLabel#hintLabel, QLabel#summaryLabel { color: #6b7280; }"
+        "QLabel#hintLabel, QLabel#summaryLabel, QLabel#historyStatus, QLabel#dbInfoLabel, "
+        "QLabel#filterLabel { color: #6b7280; }"
         "QLabel#summaryLabel { padding: 2px 8px; border: 1px solid #d1d5db; border-radius: 4px; }"
         // 选中行明显上色：这样一眼能看出上方曲线属于哪台设备
         "QTableView { selection-background-color: #dbeafe; selection-color: #111827; }"
-        "QTableView::item:selected { background: #dbeafe; color: #111827; }"));
+        "QTableView::item:selected { background: #dbeafe; color: #111827; }"
+        // 顶部标签页：简洁下划线风格
+        "QTabWidget#mainTabs::pane { border: none; border-top: 1px solid #d1d5db; top: -1px; }"
+        "QTabWidget#mainTabs QTabBar::tab { padding: 7px 20px; font-size: 13px; color: #4b5563;"
+        "  background: transparent; border: none; border-bottom: 2px solid transparent; }"
+        "QTabWidget#mainTabs QTabBar::tab:selected { color: #1d4ed8; font-weight: 600;"
+        "  border-bottom: 2px solid #2563eb; }"
+        "QTabWidget#mainTabs QTabBar::tab:hover:!selected { color: #111827; }"));
+
+    // 状态栏：右起依次是监听/帧统计，再左边是 SQLite 状态（开库结果出来前显示"初始化"）
+    m_dbLabel = new QLabel(QStringLiteral("SQLite 初始化…"), this);
+    m_dbLabel->setObjectName(QStringLiteral("dbLabel"));
+    m_dbLabel->setStyleSheet(QStringLiteral(
+        "color: #6b7280; padding: 2px 8px; border: 1px solid #d1d5db; border-radius: 4px;"));
+    statusBar()->addPermanentWidget(m_dbLabel);
 
     m_status = new QLabel(this);
     statusBar()->addPermanentWidget(m_status);
@@ -305,8 +355,9 @@ void MainWindow::onDeviceUpdated(const DeviceState &state)
 
 void MainWindow::onTelemetry(const TelemetryRecord &rec)
 {
-    // 先进历史缓冲（供曲线/卡片 200 ms 轮询），再写日志
+    // 先进内存历史缓冲（供曲线/卡片 200 ms 轮询），再交给存储层合批入库，最后写日志
     m_store->addRecord(rec);
+    m_storage->appendRecord(rec);
     logLine(QStringLiteral("[data] %1  seq=%2  %3")
                 .arg(rec.deviceId).arg(rec.seq).arg(formatPayload(rec.payload)));
 }
@@ -345,6 +396,58 @@ void MainWindow::onCurrentDeviceChanged(const QModelIndex &current, const QModel
     const DeviceState st = m_model->stateAt(src.row());
     const QString reason = st.online ? QString() : m_model->offlineReasonAt(src.row());
     m_panel->setDevice(st.deviceId, st.online, reason);
+}
+
+void MainWindow::onStorageOpened(bool ok, const QString &dbPath, const QString &error,
+                                 qint64 totalRows, const QStringList &devices)
+{
+    const QString count = QLocale(QLocale::Chinese).toString(static_cast<qlonglong>(totalRows));
+    if (ok) {
+        // 标题栏 + 状态栏都给出 "SQLite OK"，验收时一眼能确认落库链路已就绪
+        setWindowTitle(QStringLiteral("ESP32 多传感器监控终端 — Monitor · SQLite OK"));
+        m_dbLabel->setText(QStringLiteral("SQLite OK · %1 条").arg(count));
+        m_dbLabel->setStyleSheet(QStringLiteral(
+            "color: #166534; background: #dcfce7; border: 1px solid #86efac;"
+            " border-radius: 4px; padding: 2px 8px;"));
+        logLine(QStringLiteral("[db] 数据库就绪：%1（已有 %2 条，%3 台设备）")
+                    .arg(QDir::toNativeSeparators(dbPath)).arg(totalRows).arg(devices.size()));
+
+        m_history->setDbInfo(dbPath, totalRows);
+        m_history->setDevices(devices);
+        m_history->setDbReady(true);
+        m_history->refreshNow(); // 预加载一页，切过去即可看到历史数据
+    } else {
+        setWindowTitle(QStringLiteral("ESP32 多传感器监控终端 — Monitor · SQLite 失败"));
+        m_dbLabel->setText(QStringLiteral("SQLite 失败"));
+        m_dbLabel->setStyleSheet(QStringLiteral(
+            "color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5;"
+            " border-radius: 4px; padding: 2px 8px;"));
+        logLine(QStringLiteral("[db] 打开失败：%1").arg(error));
+        m_history->setDbInfo(dbPath, 0);
+        m_history->setDbReady(false, error);
+    }
+}
+
+void MainWindow::onStorageTotal(qint64 totalRows)
+{
+    m_dbLabel->setText(QStringLiteral("SQLite OK · %1 条")
+                           .arg(QLocale(QLocale::Chinese).toString(static_cast<qlonglong>(totalRows))));
+    m_history->setDbInfo(m_storage->dbPath(), totalRows);
+}
+
+void MainWindow::onStorageError(const QString &message)
+{
+    logLine(QStringLiteral("[db] %1").arg(message));
+}
+
+void MainWindow::onExportFinished(bool ok, const QString &path, const QString &detail)
+{
+    if (ok) {
+        logLine(QStringLiteral("[export] 已导出 CSV → %1").arg(QDir::toNativeSeparators(path)));
+    } else {
+        logLine(QStringLiteral("[export] 导出失败：%1（%2）")
+                    .arg(detail, QDir::toNativeSeparators(path)));
+    }
 }
 
 void MainWindow::refreshStatus()
