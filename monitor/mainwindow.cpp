@@ -1,8 +1,10 @@
 #include "mainwindow.h"
+#include "core/commandmanager.h"
 #include "core/storage.h"
 #include "core/telemetrystore.h"
 #include "model/devicetablemodel.h"
 #include "net/deviceserver.h"
+#include "ui/devicecontrolpage.h"
 #include "ui/historypage.h"
 #include "ui/telemetrypanel.h"
 
@@ -68,6 +70,8 @@ MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
 
     // 存储门面要在 buildUi 之前建好：历史页拿它发查询/接结果，主窗口接开库与进度信号
     m_storage = new Storage(this);
+    // 命令管理器也在 buildUi 前建好：设备控制页直接连它的信号
+    m_commands = new CommandManager(this);
 
     buildUi();
 
@@ -96,6 +100,34 @@ MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
     // 线程启动后在网络线程内调用 start(port)
     connect(m_netThread, &QThread::started, m_server, [this, port] { m_server->start(port); });
     m_netThread->start();
+
+    // ---- 命令通道（步骤7）：CommandManager（主线程）<-> DeviceServer（NetThread） ----
+    // 下发：CommandManager::sendRequested -> 在 NetThread 里调用 DeviceServer::sendCommand 写 socket
+    connect(m_commands, &CommandManager::sendRequested, this,
+            [this](const QString &cmdId, const QString &deviceId, const QString &name,
+                   const QJsonObject &params) {
+                DeviceServer *srv = m_server;
+                if (!srv)
+                    return;
+                QMetaObject::invokeMethod(srv, [srv, cmdId, deviceId, name, params] {
+                    srv->sendCommand(cmdId, deviceId, name, params);
+                }, Qt::QueuedConnection);
+            });
+    connect(m_server, &DeviceServer::rawTxLine, this, &MainWindow::onRawTxLine);
+    // 应答：NetThread 收到 ack -> 排队回主线程 -> CommandManager 按 cmd_id/device_id 配对
+    connect(m_server, &DeviceServer::ackReceived, this,
+            [this](const QString &cmdId, const QString &deviceId, bool ok, int code,
+                   const QString &msg, qint64 tsSec) {
+                Q_UNUSED(tsSec)
+                m_commands->handleAck(cmdId, deviceId, ok, code, msg);
+            });
+    connect(m_server, &DeviceServer::commandSendFailed, this,
+            [this](const QString &cmdId, const QString &deviceId, const QString &reason) {
+                m_commands->handleSendFailed(cmdId, deviceId, reason);
+            });
+    connect(m_commands, &CommandManager::commandQueued, this, &MainWindow::onCommandQueued);
+    connect(m_commands, &CommandManager::commandFinished, this, &MainWindow::onCommandFinished);
+    connect(m_commands, &CommandManager::lateAck, this, &MainWindow::onLateAck);
 
     // ---- 存储线程：DBThread 里打开 SQLite；随后遥测经 Storage 合批入库 ----
     connect(m_storage, &Storage::opened, this, &MainWindow::onStorageOpened);
@@ -222,15 +254,21 @@ void MainWindow::buildUi()
     splitter->setChildrenCollapsible(false);
     splitter->setSizes(QList<int>() << 450 << 400);
 
-    // ---- 历史数据页（步骤6：SQLite 历史查询 + 导出 CSV） ----
+    // ---- 设备控制页（步骤7：采样周期/阈值下发 + 命令记录）----
+    m_control = new DeviceControlPage(m_commands, this);
+    connect(m_control, &DeviceControlPage::notice, this,
+            [this](const QString &text) { logLine(QStringLiteral("[cmd] %1").arg(text)); });
+
+    // ---- 历史数据页（步骤6：SQLite 历史查询 + 导出 CSV）----
     m_history = new HistoryPage(m_storage, this);
     connect(m_history, &HistoryPage::exportFinished, this, &MainWindow::onExportFinished);
 
-    // ---- 顶部标签：实时监控 / 历史数据（后续步骤的设备页、告警、日志页继续加 tab） ----
+    // ---- 顶部标签：实时监控 / 设备控制 / 历史数据（后续步骤的告警、日志页继续加 tab） ----
     m_tabs = new QTabWidget(this);
     m_tabs->setObjectName(QStringLiteral("mainTabs"));
     m_tabs->setDocumentMode(true);
     m_tabs->addTab(splitter, QStringLiteral("实时监控"));
+    m_tabs->addTab(m_control, QStringLiteral("设备控制"));
     m_tabs->addTab(m_history, QStringLiteral("历史数据"));
     setCentralWidget(m_tabs);
     // 切到历史页时按"现在"重算相对时间窗并刷新（实时页不需要处理）
@@ -328,6 +366,8 @@ void MainWindow::onDeviceOnline(const DeviceState &state)
     const bool firstRow = (m_model->rowCount() == 0);
     m_model->applyState(state);
     m_panel->setDeviceOnline(state.deviceId, true);
+    m_control->upsertDevice(state);
+    m_commands->setDeviceOnline(state.deviceId, true);
 
     // 第一台设备上线后自动选中，监控面板随之显示这台设备
     if (firstRow && m_table->selectionModel() && !m_table->selectionModel()->hasSelection()) {
@@ -345,12 +385,16 @@ void MainWindow::onDeviceOffline(const QString &deviceId, const QString &reason)
     m_model->setOffline(deviceId, reason);
     m_panel->setDeviceOnline(deviceId, false, reason);
     logLine(QStringLiteral("[offline] %1  原因：%2").arg(deviceId, reason));
+    // 同步到控制页与命令管理器（在线状态变化 + 等待中的命令立即判失败）
+    m_control->setDeviceOffline(deviceId, reason);
+    m_commands->setDeviceOnline(deviceId, false);
 }
 
 void MainWindow::onDeviceUpdated(const DeviceState &state)
 {
     // 仅刷新表格里的"最后活跃/最近序号"等列，不再写日志（心跳很频繁）
     m_model->applyState(state);
+    m_control->upsertDevice(state); // 控制页只更新设备提示（对端/固件/最近状态）
 }
 
 void MainWindow::onTelemetry(const TelemetryRecord &rec)
@@ -396,6 +440,7 @@ void MainWindow::onCurrentDeviceChanged(const QModelIndex &current, const QModel
     const DeviceState st = m_model->stateAt(src.row());
     const QString reason = st.online ? QString() : m_model->offlineReasonAt(src.row());
     m_panel->setDevice(st.deviceId, st.online, reason);
+    m_control->selectDevice(st.deviceId); // 设备控制页的目标设备跟随设备表选中行
 }
 
 void MainWindow::onStorageOpened(bool ok, const QString &dbPath, const QString &error,
@@ -448,6 +493,67 @@ void MainWindow::onExportFinished(bool ok, const QString &path, const QString &d
         logLine(QStringLiteral("[export] 导出失败：%1（%2）")
                     .arg(detail, QDir::toNativeSeparators(path)));
     }
+}
+
+void MainWindow::onRawTxLine(const QString &peer, const QByteArray &line)
+{
+    logLine(QStringLiteral("[tx] %1 | %2").arg(peer, QString::fromUtf8(line)));
+}
+
+void MainWindow::onCommandQueued(const CommandRecord &rec)
+{
+    QString text = QStringLiteral("[cmd] → %1 %2(%3) cmd_id=%4")
+                       .arg(rec.deviceId, rec.name,
+                            CommandManager::formatParams(rec.name, rec.params), rec.cmdId);
+    if (rec.attempt > 1)
+        text += QStringLiteral("（第 %1 次尝试）").arg(rec.attempt);
+    logLine(text);
+}
+
+void MainWindow::onCommandFinished(const CommandRecord &rec)
+{
+    const qint64 elapsed = rec.finishedMs > rec.sentMs ? rec.finishedMs - rec.sentMs : 0;
+    const QString params = CommandManager::formatParams(rec.name, rec.params);
+    switch (rec.status) {
+    case CommandStatus::Ok: {
+        QString text = QStringLiteral("[cmd] ack ✓ cmd_id=%1 %2 %3(%4) 成功 %5 ms")
+                           .arg(rec.cmdId, rec.deviceId, rec.name, params)
+                           .arg(elapsed);
+        if (!rec.message.isEmpty())
+            text += QStringLiteral(" · %1").arg(rec.message);
+        logLine(text);
+        break;
+    }
+    case CommandStatus::Error: {
+        QString text = QStringLiteral("[cmd] ack ✗ cmd_id=%1 %2 %3(%4) 失败 code=%5 %6 ms")
+                           .arg(rec.cmdId, rec.deviceId, rec.name, params)
+                           .arg(rec.code)
+                           .arg(elapsed);
+        if (!rec.message.isEmpty())
+            text += QStringLiteral(" · %1").arg(rec.message);
+        logLine(text);
+        break;
+    }
+    case CommandStatus::Timeout:
+        logLine(QStringLiteral("[cmd] 超时指令 cmd_id=%1 %2 %3(%4)：%5")
+                    .arg(rec.cmdId, rec.deviceId, rec.name, params, rec.message));
+        break;
+    case CommandStatus::Failed:
+        logLine(QStringLiteral("[cmd] 未送达 cmd_id=%1 %2 %3(%4)：%5")
+                    .arg(rec.cmdId, rec.deviceId, rec.name, params, rec.message));
+        break;
+    case CommandStatus::Pending:
+        break;
+    }
+}
+
+void MainWindow::onLateAck(const QString &cmdId, const QString &deviceId, bool ok, int code,
+                           const QString &msg)
+{
+    logLine(QStringLiteral("[cmd] 忽略 ack（未匹配或已过期）：cmd_id=%1 来自 %2 status=%3 code=%4 msg=%5")
+                .arg(cmdId, deviceId, ok ? QStringLiteral("ok") : QStringLiteral("error"))
+                .arg(code)
+                .arg(msg));
 }
 
 void MainWindow::refreshStatus()

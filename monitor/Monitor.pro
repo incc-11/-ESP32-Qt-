@@ -14,28 +14,34 @@ INCLUDEPATH += $$PWD $$PWD/net $$PWD/core $$PWD/model $$PWD/ui $$PWD/db
 HEADERS += \
     mainwindow.h \
     core/types.h \
+    core/commandmanager.h \
     core/deviceregistry.h \
     core/storage.h \
     core/telemetrystore.h \
     db/storageworker.h \
     net/deviceserver.h \
     net/devicesession.h \
+    model/commandlogmodel.h \
     model/devicetablemodel.h \
     model/historytablemodel.h \
+    ui/devicecontrolpage.h \
     ui/historypage.h \
     ui/telemetrypanel.h
 
 SOURCES += \
     main.cpp \
     mainwindow.cpp \
+    core/commandmanager.cpp \
     core/deviceregistry.cpp \
     core/storage.cpp \
     core/telemetrystore.cpp \
     db/storageworker.cpp \
     net/deviceserver.cpp \
     net/devicesession.cpp \
+    model/commandlogmodel.cpp \
     model/devicetablemodel.cpp \
     model/historytablemodel.cpp \
+    ui/devicecontrolpage.cpp \
     ui/historypage.cpp \
     ui/telemetrypanel.cpp
 

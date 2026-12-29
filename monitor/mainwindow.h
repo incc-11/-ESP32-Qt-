@@ -12,6 +12,8 @@ class QSortFilterProxyModel;
 class QTabWidget;
 class QTableView;
 class QThread;
+class CommandManager;
+class DeviceControlPage;
 class DeviceServer;
 class DeviceTableModel;
 class HistoryPage;
@@ -19,9 +21,10 @@ class Storage;
 class TelemetryPanel;
 class TelemetryStore;
 
-// 主窗口（步骤6 布局）：
+// 主窗口（步骤7 布局）：
 //   顶部 QTabWidget：
 //     - 实时监控：上 = 实时监控面板（4 卡片 + 4 曲线），下 = 设备表 | 通信日志
+//     - 设备控制：下发采样周期/阈值，命令记录表（等待 ack / 成功 / 失败 / 超时）
 //     - 历史数据：SQLite 历史查询（设备/时间筛选 + 导出 CSV）
 //   状态栏右侧：SQLite 状态灯（SQLite OK · N 条）+ 监听/帧统计；标题栏在开库成功后追加 "SQLite OK"
 class MainWindow : public QMainWindow
@@ -55,6 +58,11 @@ private slots:
     void onStorageTotal(qint64 totalRows);
     void onStorageError(const QString &message);
     void onExportFinished(bool ok, const QString &path, const QString &detail);
+    void onRawTxLine(const QString &peer, const QByteArray &line);
+    void onCommandQueued(const CommandRecord &rec);
+    void onCommandFinished(const CommandRecord &rec);
+    void onLateAck(const QString &cmdId, const QString &deviceId, bool ok, int code,
+                   const QString &msg);
 
 private:
     void buildUi();
@@ -75,6 +83,8 @@ private:
     TelemetryPanel *m_panel = nullptr;
     Storage *m_storage = nullptr;
     HistoryPage *m_history = nullptr;
+    CommandManager *m_commands = nullptr;
+    DeviceControlPage *m_control = nullptr;
 
     QString m_dbPath;
     quint16 m_port = 0;
