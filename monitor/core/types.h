@@ -27,7 +27,36 @@ struct TelemetryRecord {
     QJsonObject payload;       // 原始 payload，如 {"temp":25.3,"humi":48.2,"light":320}
 };
 
+// 入库/查历史用的扁平行：把 TelemetryRecord.payload 拆成 4 个定长指标列
+// 字段下标顺序与 telemetrystore.h 里的 Metric 枚举（temp/humi/light/co2）一致
+enum TelemetryField {
+    FieldTemp = 0,
+    FieldHumi,
+    FieldLight,
+    FieldCo2,
+    FieldCount
+};
+
+struct TelemetryRow {
+    qint64  id = 0;                 // SQLite 自增主键（入库前为 0，查询时带出）
+    QString deviceId;
+    qint64  seq = -1;
+    qint64  devTsSec = 0;           // 设备上报的 ts（秒）
+    qint64  recvMs = 0;             // 监控端接收时刻（毫秒，本地时钟）
+    double  value[FieldCount] = {0.0, 0.0, 0.0, 0.0};
+    quint8  validMask = 0;          // bit i 置位 = value[i] 有效；无效指标入库为 NULL，不补 0
+    QString payload;                // 原始 payload JSON（紧凑），便于事后追溯未知字段
+
+    bool has(int field) const { return (validMask & (1u << field)) != 0; }
+    void set(int field, double v)
+    {
+        value[field] = v;
+        validMask |= static_cast<quint8>(1u << field);
+    }
+};
+
 Q_DECLARE_METATYPE(DeviceState)
 Q_DECLARE_METATYPE(TelemetryRecord)
+Q_DECLARE_METATYPE(TelemetryRow)
 
 #endif // TYPES_H
