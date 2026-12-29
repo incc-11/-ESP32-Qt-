@@ -49,10 +49,25 @@
 
 | 命令 `name` | `params` | 成功应答 | 失败应答 |
 |---|---|---|---|
-| `set_sample_period` | `{"ms": 500}`，范围 100~10000 | `status:"ok", code:0, msg:"sample_period_ms=500"`，并立即切换上报周期 | 越界 → `status:"error", code:2` |
+| `set_sample_period` | `{"ms": 500}`，范围 100~10000（整数） | `status:"ok", code:0, msg:"sample_period_ms=500"`，并立即切换上报周期 | 越界/非整数 → `status:"error", code:2` |
+| `set_threshold` | `{"temp_high": 35, "humi_high": 80, "co2_high": 1000}`；温度 0~80 ℃、湿度 20~100 %、CO₂ 400~5000 ppm | `status:"ok", code:0, msg:"temp_high=35 humi_high=80 co2_high=1000"`，并保存阈值 | 缺字段/非数值/越界 → `status:"error", code:2`，`msg` 指出具体字段 |
 | 其它 | — | — | `status:"error", code:1, msg:"未知命令：…"` |
 
 `ack` 的 `code`：0 成功、1 未知命令、2 参数越界（后续步骤新增命令时沿用此约定）。
+`ack` 的 `status` 只能是 `ok` 或 `error`；监控端对其它取值按非法帧处理（`[bad]`）。
+设备必须把收到的 `cmd_id` 与自身 `device_id` 原样回填到 `ack`，监控端以此配对。
+
+## 命令下发与应答（步骤7，监控端实现约定）
+
+- **命令规格**集中定义在 `CommandManager::specs()`，与上表一致：`set_sample_period(ms 100~10000 整数)`、`set_threshold(temp_high 0~80 / humi_high 20~100 / co2_high 400~5000)`；
+- **cmd_id**：监控端生成，格式 `cmd-0001`、`cmd-0002`…（进程内单调递增，不复用）。设备回 `ack` 时必须原样带回；监控端只在 `cmd_id` 位于等待表且 `device_id` 等于目标设备时接受该 `ack`；
+- **cmd.seq**：监控端下发 `cmd` 的 `seq` 固定为 `0`（不参与遥测序号统计）；
+- **下发前校验**：目标设备必须在线、参数按规格合法，否则不发帧（界面提示 `未下发：…`，日志 `[cmd] 未下发：…`），也不产生命令记录；
+- **超时**：发出后 3 s（`CommandManager::timeoutMs()`，检查粒度 50 ms）未收到匹配 `ack` 即判超时；超时记录保留在记录表，可人工"重试上次"；
+- **重试**：沿用原参数但分配**新的 `cmd_id`**，`attempt + 1`；因此旧命令的迟到 `ack` 无法匹配新命令，只会被当作过期 `ack` 忽略；
+- **过期/不匹配 ack**：`cmd_id` 不存在、已超时或 `device_id` 不符的 `ack` 只写日志 `[cmd] 忽略 ack（未匹配或已过期）：…`，不改变任何命令状态；
+- **设备掉线**：等待期间设备离线（连接断开/心跳超时/被新连接替换），该设备上所有等待中的命令立即置为"未发送：设备离线，命令未确认"，不必等满 3 s；
+- **不落库**：`cmd` / `ack` 只走网络与内存记录，不写 SQLite `telemetry` 表（该表只存遥测；`db_check.py` 的设备数不包含只做命令测试的假设备）。
 
 ## 入库字段映射（步骤6，SQLite）
 

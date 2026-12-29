@@ -15,7 +15,7 @@
 | 4 | 设备模拟器 Simulator（3 节点 + 故障注入 + cmd 应答） | ✅ 已完成 |
 | 5 | 实时数值卡片 + Qt Charts 曲线（时间窗 / 暂停 / 跟随选中设备） | ✅ 已完成 |
 | 6 | SQLite 入库（DBThread 批量事务）+ 历史查询 + 导出 CSV | ✅ 已完成 |
-| 7 | 采样配置下发与 ACK / 超时 | 待做 |
+| 7 | 设备控制页：下发采样周期/阈值 + ACK 配对 + 3 s 超时 + 重试 | ✅ 已完成 |
 | 8 | 告警规则与告警中心 | 待做 |
 | 9 | 通信日志页 + 通信质量统计 | 待做 |
 | 10 | Release 打包、README、测试证据、报告与演示视频 | 待做 |
@@ -28,27 +28,30 @@ common/                   设备端与 Qt 端共用代码
   protocol.h / .cpp       NDJSON 消息解析与组包（Protocol::parseLine 等）
   linebuffer.h            字节流 → 行的分帧缓冲（半包/超长/溢出规则），Monitor 与 Simulator 共用
   common.pri              被 Monitor.pro / Simulator.pro include
-docs/protocol.md          协议字段、示例、会话与序号约定、入库字段映射
-docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线、步骤6 历史查询）
+docs/protocol.md          协议字段、示例、会话与序号约定、入库字段映射、命令下发与应答约定
+docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线、步骤6 历史查询、步骤7 命令下发）
 monitor/                  Qt 监控终端
   Monitor.pro
   main.cpp                命令行参数解析（[端口] [--db 数据库文件]）
-  mainwindow.h / .cpp     主窗口：QTabWidget（实时监控 / 历史数据）+ 状态栏 SQLite 状态
-  core/types.h            DeviceState / TelemetryRecord / TelemetryRow（跨线程传递的结构体）
+  mainwindow.h / .cpp     主窗口：QTabWidget（实时监控 / 设备控制 / 历史数据）+ 状态栏 SQLite 状态
+  core/types.h            DeviceState / TelemetryRecord / TelemetryRow / CommandRecord
   core/deviceregistry.h/.cpp  设备注册表：在线状态、lastSeen、心跳超时、seq 连续性、deviceUpdated 节流刷新
   core/telemetrystore.h/.cpp  遥测历史缓冲：按设备存定长采样（1200 点）+ 指标元信息（名称/单位/颜色/小数位）
+  core/commandmanager.h/.cpp  命令管理器：命令规格与校验、cmd_id 分配、ack 配对、3 s 超时、重发、设备离线即失败
   core/storage.h/.cpp     存储门面（主线程）：500 ms 合批缓冲、DBThread 管理、查询请求号、退出冲刷
   db/storageworker.h/.cpp 存储线程对象（DBThread）：独占 QSqlDatabase、建表建索引、批量事务 INSERT、历史 SELECT
-  net/devicesession.h/.cpp    一条连接：按 '\n' 分帧（半包/粘包/超长保护）
-  net/deviceserver.h/.cpp     QTcpServer + 解析分发 + 转发注册表事件
+  net/devicesession.h/.cpp    一条连接：按 '\n' 分帧（半包/粘包/超长保护）+ sendLine 写帧
+  net/deviceserver.h/.cpp     QTcpServer + 解析分发 + 转发注册表事件 + sendCommand / ackReceived
   model/devicetablemodel.h/.cpp  设备表模型（QAbstractTableModel）：7+1 列、状态灯、排序键、离线原因
   model/historytablemodel.h/.cpp 历史表模型（QAbstractTableModel）：8 列只读、缺失指标显示 —、悬停看 payload
+  model/commandlogmodel.h/.cpp   命令记录表模型（QAbstractTableModel）：7 列、等待/成功/失败/超时/未发送着色
   ui/telemetrypanel.h/.cpp    实时监控面板：4 张数值卡片 + 4 张 QChart 曲线、时间窗、暂停、200 ms 刷新
   ui/historypage.h/.cpp       历史数据页：设备/时间筛选（预设 + 起止时间）、防抖查询、导出 CSV（UTF-8 BOM）
+  ui/devicecontrolpage.h/.cpp 设备控制页：目标设备跟随设备表、下发采样周期/阈值、最近命令结果、“重试上次”、命令记录表
 simulator/                设备模拟器（独立子工程，产出 bin/Simulator.exe）
   Simulator.pro
   main.cpp                命令行参数解析（--host/--port/--nodes/--period/--start）
-  nodesim.h / .cpp        单个虚拟节点：连接/重连、数据生成、故障注入、cmd→ack
+  nodesim.h / .cpp        单个虚拟节点：连接/重连、数据生成、故障注入、cmd→ack（周期/阈值/忽略下次 cmd）
   simwindow.h / .cpp      模拟器窗口：连接参数、节点表、故障注入按钮、日志
 scripts/                  验证脚本（不依赖模拟器 GUI）
   send_test.py            步骤1：发原始行
@@ -56,6 +59,8 @@ scripts/                  验证脚本（不依赖模拟器 GUI）
   table_test.py           步骤3：3 台设备在线→断连/心跳超时，验证设备表
   fake_monitor.py         步骤4：假监控端，验证模拟器的 cmd→ack 与周期切换
   db_check.py             步骤6：检查 SQLite 库（总行数/设备/seq 连续性/NULL 指标/末行样例，支持 --json）
+  fake_device.py          步骤7：假设备群（t-ok / t-silent / t-range / t-late），验证 ack 配对/失败/超时/过期 ack
+  sim_cmd_check.py        步骤7：假监控端直接给模拟器下发 5 条命令，验证设备侧 code=0/1/2 与周期切换
 bin/                      可执行文件输出目录（已 gitignore）；运行时数据库在 bin/data/monitor.db
 ```
 
@@ -65,10 +70,12 @@ bin/                      可执行文件输出目录（已 gitignore）；运�
 主线程（UI）                              NetThread（QThread）
 MainWindow  <── queued signals ──  DeviceServer
  ├─ TelemetryStore  (定长历史缓冲)             ├─ QTcpServer
- │    └─ TelemetryPanel (卡片 + 4×QChart)      ├─ DeviceSession × N  (分帧)
- ├─ Storage (存储门面：500 ms 合批缓冲)         └─ DeviceRegistry     (在线状态/心跳扫描/seq)
- │    └─ QVector<TelemetryRow>                      ↑ 解析后的 TelemetryRecord / 事件
- ├─ DeviceTableModel / QSortFilterProxyModel
+ │    └─ TelemetryPanel (卡片 + 4×QChart)      ├─ DeviceSession × N  (分帧 / sendLine)
+ ├─ Storage (存储门面：500 ms 合批缓冲)         ├─ DeviceRegistry     (在线状态/心跳扫描/seq)
+ │    └─ QVector<TelemetryRow>                  └─ sendCommand()      (写 cmd 帧)
+ ├─ DeviceTableModel / QSortFilterProxyModel         ↑ 解析后的 TelemetryRecord / 事件 / ackReceived
+ ├─ CommandManager (cmd_id 登记 / ack 配对 / 3 s 超时 / 重发)
+ │    └─ DeviceControlPage ── CommandLogModel
  ├─ HistoryPage ── HistoryTableModel           DBThread（QThread）
  └─ QPlainTextEdit (通信日志)                  StorageWorker（独占 QSqlDatabase "monitor_storage"）
                                                  ├─ INSERT 批量事务（10 Hz×N 台设备合并写入）
@@ -77,7 +84,8 @@ MainWindow  <── queued signals ──  DeviceServer
                                                   SQLite 文件 <exe目录>/data/monitor.db（WAL）
 ```
 
-- 网络线程里只做"收字节 → 分帧 → 解析 → 更新状态 → 发信号"，不碰任何控件；
+- 网络线程里只做"收字节 → 分帧 → 解析 → 更新状态 → 发信号/写帧"，不碰任何控件；
+- **命令通道**：`CommandManager` 在主线程负责校验、`cmd_id` 分配、3 s 超时与重试；`sendRequested` 经队列连接转到 NetThread 调用 `DeviceServer::sendCommand()` → `DeviceSession::sendLine()` 写 socket；设备 `ack` 由 `DeviceServer::ackReceived` 排队回主线程，再按 `cmd_id + device_id` 配对；不匹配/已过期的 ack 只走 `lateAck` 写日志；
 - **数据库连接只在 DBThread 里创建和使用**：`QSqlDatabase::addDatabase("QSQLITE", "monitor_storage")` 在 `StorageWorker::open()`（跑在 DBThread）中调用，主线程从不碰 `QSqlDatabase`；跨线程只传结构体与请求号；
 - 跨线程的结构体（`DeviceState`、`TelemetryRecord`、`TelemetryRow`、`QVector<TelemetryRow>`）在 `DeviceRegistry`/`DeviceServer`/`Storage`/`StorageWorker` 构造时用 `qRegisterMetaType` 注册；
 - 退出顺序：`MainWindow` 先用 `BlockingQueuedConnection` 调 `DeviceServer::shutdown()` 并回收 NetThread（不再有新遥测），再调 `Storage::shutdown()` 把缓冲剩余数据阻塞写库、在 DBThread 内关库并 `removeDatabase`，最后 `quit()/wait()` 回收 DBThread。
@@ -140,9 +148,10 @@ mingw32-make SHELL=cmd.exe -j4
 **连接与协议行为**：连接成功后先发 `hello`，随后按周期发 `telemetry`、每 5 s 发 `heartbeat`（`telemetry.seq` 从 1 连续递增；心跳单独计数，不进丢包统计）；断开/连接失败 3 s 后自动重连（可勾选关闭）；重连后序号从 1 重新开始。收到 `cmd` 后立即回 `ack`：
 
 - `set_sample_period {ms}`：100~10000 合法 → `ack status=ok, msg=sample_period_ms=500`，并**真的**把上报定时器改成新周期；越界 → `error, code=2`；
+- `set_threshold {temp_high, humi_high, co2_high}`：温度 0~80 ℃、湿度 20~100 %、CO₂ 400~5000 ppm 合法 → `ack ok, msg="temp_high=… humi_high=… co2_high=…"` 并保存阈值（供步骤8 生成 `event`）；缺字段/越界 → `error, code=2`；
 - 其它命令名 → `error, code=1, msg=未知命令：…`。
 
-**故障注入**（按钮作用于表格中选中的节点，都是"下一次上报生效"）：
+**故障注入**（按钮作用于表格中选中的节点；前六项作用于下一次上报/心跳，最后一项作用于下一次收到的 `cmd`）：
 
 | 按钮 | 设备端行为 | 监控端应有反应 |
 |---|---|---|
@@ -152,6 +161,7 @@ mingw32-make SHELL=cmd.exe -j4
 | 立即断线 | `abort()` 当前连接 | `[offline] 连接断开`，3 s 后 `[online]` |
 | 暂停遥测 | 停发 `telemetry`（心跳照发） | 仍在线，数值不再更新 |
 | 暂停心跳 | 停发 `heartbeat` | 12 s 后 `[offline] 心跳超时…`，恢复后自动 `[online]` |
+| 忽略下次 cmd | 收到下一条 `cmd` 时不执行也不回 `ack` | 3 s 后 `[cmd] 超时指令…`，可点「重试上次」 |
 
 ### 步骤4 验证（保留）
 
@@ -165,6 +175,124 @@ mingw32-make SHELL=cmd.exe -j4
 3. 不经过 Monitor 验证 `cmd`：`python scripts/fake_monitor.py 16`（先用 `taskkill /IM Monitor.exe` 停掉监控端，模拟器会每 3 s 重试接入）。实测：`ack c-test-1 ok 0 sample_period_ms=500`、`ack c-test-2 error 1 未知命令：no_such_cmd`，且 sim-01 的遥测间隔从 `1.0 s` 变为 `0.5 s`。
 
 界面截图：`docs/screenshots/step4_simulator.png`、`docs/screenshots/step4_monitor_with_simulator.png`。
+
+## 设备控制与命令应答（步骤7）
+
+### 界面布局（当前）
+
+主窗口顶部 `QTabWidget` 增加第三个页签 `设备控制`，顺序为 `实时监控 / 设备控制 / 历史数据`。底部命令记录表与上方下发区同页，截图时不用来回切页；设备表与实时曲线布局未变。
+
+```
+┌─ 实时监控 ┬ 设备控制 ┬ 历史数据 ─────────────────────────────────────────────┐
+│ 设备控制   命令经 NetThread 下发 · 设备回 ack 后按 cmd_id 配对 · 3 s 未收到 ack 判超时，可点“重试上次”重发   等待 ack：1 条│
+│ ┌ 目标设备（跟随“实时监控”页设备表的选中行，也可在此下拉切换）──────────────────────────────────────┐ │
+│ │ 设备 [sim-01（在线）▾]  ● 在线 · 对端 127.0.0.1:3463 · 固件 1.0 · 传感器 temp,humi,light,co2   [重试上次] │ │
+│ └──────────────────────────────────────────────────────────────────────────────────────────┘ │
+│ ┌ 采样周期（set_sample_period）──────────┐ ┌ 告警阈值（set_threshold）──────────────────────────────┐ │
+│ │ 下发后设备立即切换 telemetry 上报周期…  │ │ 温度上限 [35.0 ℃]  湿度上限 [80.0 %]  CO₂ 上限 [1000 ppm]    │ │
+│ │ [ 500 ms ] [下发周期]                  │ │ 温度/湿度/CO₂ 上限；设备侧允许 …                     [下发阈值] │ │
+│ └────────────────────────────────────────┘ └──────────────────────────────────────────────────────┘ │
+│ 最近命令  ✓ cmd-0002 sim-01 设置告警阈值 执行成功 · 17 ms · temp_high=35 humi_high=80 co2_high=1000      │
+│ 命令记录（最新在上 · 最多 200 条 · 悬停看 cmd_id 与尝试次数 · 橙=等待 ack，绿=成功，红=失败/超时/未发送）        │
+│ ┌──────────────┬────────┬────────────┬──────────────────────────────┬────────────┬────────┬─────────┐ │
+│ │ 时间          │ 设备   │ 命令       │ 参数                         │ 状态       │ 耗时   │ 说明     │ │
+│ │ 17:31:54.331 │ sim-02 │ 设置采样周期│ ms=500                      │ 成功       │ 13 ms  │ 第 2 次尝试… │ │
+│ │ 17:31:45.319 │ sim-02 │ 设置采样周期│ ms=500                      │ 超时       │ 3001 ms│ 超过 3000 ms…│ │
+│ └──────────────┴────────┴────────────┴──────────────────────────────┴────────────┴────────┴─────────┘ │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **目标设备**：设备控制页的下拉与“实时监控”页设备表的选中行双向语义一致（点表格某行 → 下拉自动切过去）；下拉项实时显示 `（在线）/（离线）`，右侧红/绿字显示 `● 在线 · 对端 · 固件 · 传感器` 或 `○ 离线 · 原因`；
+- **两组下发**：`采样周期`（100~10000 ms，步进 100，默认 1000 ms）与 `告警阈值`（温度 0~80 ℃、湿度 20~100 %、CO₂ 400~5000 ppm）；
+- **结果条**：显示最近一条命令的完整结论（`已下发 … 等待 ack…` / `✓ … 执行成功 · 12 ms · sample_period_ms=500` / `✗ … 执行失败 · code=2` / `✗ … 超时` / `未下发：设备不在线`），颜色与状态一致；
+- **重试上次**：只有最近一条命令已经结束（成功/失败/超时）且不在等待中才可点；错误、超时、未发送后都可一键重发；沿用参数但**分配新的 `cmd_id`**、`attempt+1`，不会把旧命令的迟到 ack 误配给新命令；
+- **命令记录表**（`CommandLogModel`，`QAbstractTableModel`）：7 列 `时间（HH:mm:ss.zzz）/ 设备 / 命令 / 参数 / 状态 / 耗时（ms）/ 说明（ack.msg 或失败原因）`；等待 ack 为橙色、成功为绿色、失败/超时/未发送为红色；`attempt > 1` 在说明列标注 `第 N 次尝试 · …`；悬停提示含 `cmd_id`、尝试次数、原始参数 JSON；最新在上，最多保留 200 条；
+- 顶部右侧 `等待 ack：N 条 / 空闲` 表示当前挂起命令数（多个命令可同时等待，各自独立超时）。
+
+### 命令规格（`CommandManager::specs` 与 `docs/protocol.md` 同源）
+
+| 命令 `name` | 界面名称 | `params` | 取值范围 | 成功 `ack` 示例 | 失败 |
+|---|---|---|---|---|---|
+| `set_sample_period` | 设置采样周期 | `{"ms": 500}` | ms 整数 100~10000 | `status:"ok", code:0, msg:"sample_period_ms=500"` | 越界 `code=2` |
+| `set_threshold` | 设置告警阈值 | `{"temp_high":35,"humi_high":80,"co2_high":1000}` | 温度 0~80、湿度 20~100、CO₂ 400~5000 | `status:"ok", code:0, msg:"temp_high=35 humi_high=80 co2_high=1000"` | 缺字段/越界 `code=2` |
+| 其它 | — | — | — | — | `status:"error", code:1, msg:"未知命令：…"` |
+
+双保险校验：
+1. 界面输入控件本身限定范围（`QSpinBox/QDoubleSpinBox`），避免误操作；
+2. `CommandManager::validate()` 按上表再校验一次（命令名、必填、数值类型、整数、范围），不通过时**不发帧、不产生记录**，结果条与日志直接显示 `未下发：参数 ms 超出范围 100~10000（当前 50）` 之类；
+3. 设备侧（Simulator）收到命令也按同一张表校验，非法时真正回 `ack error code=2` —— 用于验证监控端对失败应答的展示；脚本 `sim_cmd_check.py` 覆盖这一段。
+
+### 下发 → 应答 → 超时 → 重试 流程
+
+```
+设备控制页（主线程）                CommandManager（主线程）                 NetThread / DeviceServer
+ 点“下发周期” ── sendCommand() ──► ① 设备在线? ② validate 参数
+                                   ③ 分配 cmd_id=cmd-000N，记录 sentMs
+                                   ④ commandQueued / sendRequested
+                                          │ 队列连接（跨线程）
+                                          ▼
+                                   ⑤ DeviceServer::sendCommand()
+                                      按 device_id 找当前会话 → makeCmd → session->sendLine()
+                                      写 socket 成功 → rawTxLine → 日志 [tx] ip | {cmd JSON}
+                                      找不到会话/写失败 → commandSendFailed
+ ◄── 设备回 ack ──[rx]──────────   ⑥ ackReceived(cmd_id, device_id, ok, code, msg)
+                                   ⑦ handleAck: 必须 cmd_id 在等待表且 device_id 匹配
+                                      匹配 → 状态=成功/失败(code) → commandFinished（记录表原位刷新）
+                                      不匹配/已超时/设备不符 → lateAck：只写日志“[cmd] 忽略 ack…”，不改任何状态
+ ⑧ 超时：QTimer 每 50 ms 扫等待表，now - sentMs ≥ 3000 → 状态=超时（message: 超过 3000 ms 未收到 ack…）
+ ⑨ 等待期间设备离线：setDeviceOnline(false) 立即把所有该设备等待中命令置为“未发送：设备离线，命令未确认”，不必等满 3 s
+```
+
+- 命令状态枚举 `CommandStatus`：`Pending / Ok / Error / Timeout / Failed`，与 `CommandRecord` 一起在 `types.h` 定义并注册元类型；
+- `cmd_id` 由 `CommandManager` 生成 `cmd-0001`、`cmd-0002`…（进程内单调递增）；一条命令对应一个 `cmd_id`，重试换新号；
+- 发送是**队列连接**到 NetThread 执行的，UI 线程不做 socket 写操作；`DeviceServer` 里任何 `ack` 都先在 NetThread 解析并校验 `status` 只允许 `ok/error`，非法 status 走 `badFrame`；
+- 每次下发/应答/超时都写通信日志：`[cmd] → …`、`[tx] peer | {json}`、`[rx] peer | {ack json}`、`[cmd] ack ✓/✗ …`、`[cmd] 超时指令 …`、`[cmd] 未下发 …`、`[cmd] 忽略 ack（未匹配或已过期）…`；
+- 命令与 `ack` 只走网络与内存记录，不写 SQLite `telemetry` 表（表只存遥测）。
+
+### 步骤7 验证（当前）
+
+```bash
+export PATH="/c/Qt/Qt5.12.11/5.12.11/mingw73_64/bin:$PATH"
+# ① 正常下发 + 超时/重试（真实模拟器）
+./bin/Monitor.exe 9000
+./bin/Simulator.exe --host 127.0.0.1 --port 9000 --nodes 3 --period 1000 --start
+#    Monitor：实时监控页选中 sim-01 → 设备控制页 → 周期调 500 ms → 下发周期 → 再点下发阈值
+#    超时/重试：Simulator 选中 sim-02 → 点「忽略下次 cmd」→ Monitor 选中 sim-02 → 下发周期
+#    约 1 s 截图（等待 ack），再过 2.5 s（超时），点「重试上次」→ sim-02 正常 ack
+
+# ② 四类异常应答（假设备群；先关掉 Simulator，保持 Monitor 运行）
+python scripts/fake_device.py 9000 150
+#    Monitor 依次对 t-ok / t-range / t-silent / t-late 下发周期；
+#    最后一个再等 1.6 s 让 t-late 的 4.2 s 迟到 ack 到达（应被忽略）
+#    设备表离线行（sim-01）上点下发 → 未下发提示
+
+# ③ 设备侧命令校验（假监控端；先关掉 Monitor，启动 Simulator 1 个节点）
+./bin/Simulator.exe --host 127.0.0.1 --port 9000 --nodes 1 --period 1000 --start
+python scripts/sim_cmd_check.py 9000 13
+```
+
+实测记录：
+
+| 检查项 | 结果 |
+|---|---|
+| 正常下发采样周期 | 对 sim-01 点「下发周期」（界面 500 ms）：日志 `[cmd] → sim-01 set_sample_period(ms=500) cmd_id=cmd-0001`、`[tx] … {"cmd_id":"cmd-0001",…,"params":{"ms":500},…}`、`[cmd] ack ✓ … 成功 12 ms · sample_period_ms=500`；Simulator 节点表 `sim-01 周期 500、收到 ACK 2`，日志 `sim-01 ← cmd[cmd-0001] set_sample_period({"ms":500}) → ack ok: sample_period_ms=500`；之后 sim-01 遥测由 1 Hz 变 2 Hz |
+| 正常下发阈值 | 点「下发阈值」（界面 35.0 ℃ / 80.0 % / 1000 ppm）：`cmd-0002` 成功 17 ms，`msg = temp_high=35 humi_high=80 co2_high=1000`；Simulator 日志 `ack ok: temp_high=35 humi_high=80 co2_high=1000`，节点表 `收到 ACK` 继续 +1 |
+| 等待 ack 状态 | Simulator 对 sim-02 点「忽略下次 cmd」后，Monitor 对 sim-02 下发周期：结果条橙色 `已下发 [cmd-0003] … 等待 ack…`，顶部 `等待 ack：1 条`，记录表新行 `等待 ack… / 耗时 — / 已发送，等待设备 ack`（约 1 s 截图）。Simulator 日志：`sim-02 ← cmd[cmd-0003] … 故障注入生效，不执行也不回 ack` |
+| 3 s 超时 | 继续等到 3 s：记录变红 `超时 / 3001 ms / 超过 3000 ms 未收到 ack（设备可能离线或未处理该命令）`，日志 `[cmd] 超时指令 cmd_id=cmd-0003 …`；顶部回到 `空闲`；「重试上次」按钮变为可点 |
+| 重试上次成功 | 点「重试上次」：日志 `[cmd] → sim-02 set_sample_period(ms=500) cmd_id=cmd-0004（第 2 次尝试）` → `ack ✓ … 成功 13 ms · sample_period_ms=500`；记录表新行绿色 `成功 / 13 ms / 第 2 次尝试 · sample_period_ms=500`；原超时行保留 |
+| 失败应答（code=2） | 假设备 `t-range` 收到命令后回 `status=error code=2`：Monitor 记录 `失败 (code=2) / 9 ms / ms 超出范围 100~10000（模拟设备拒绝）`（红字），日志 `[cmd] ack ✗ … 失败 code=2 9 ms · …` |
+| 沉默设备超时 | `t-silent` 永不回 ack：`超时 / 3050 ms`，日志 `[cmd] 超时指令 cmd_id=cmd-0007 …`，无 `[rx] ack` |
+| 迟到 ack 被忽略 | `t-late` 在 4.2 s 后才回 ack：3 s 时先判 `超时 / 3053 ms`；4.2 s 时日志 `[cmd] 忽略 ack（未匹配或已过期）：cmd_id=cmd-0008 来自 t-late status=ok code=0 msg=late ack for set_sample_period`，记录表该行**仍保持超时**、不被“翻绿”，`等待 ack` 计数不变 |
+| 离线设备拒绝下发 | 选中已离线的 `sim-01` 点「下发周期」：不产生 `[tx]`、不新增记录行，结果条红字 `未下发：设备 sim-01 不在线`，日志 `[cmd] 未下发：设备 sim-01 不在线`；设备下拉显示 `sim-01（离线）` 与 `○ 离线 · 连接断开` |
+| 设备侧命令校验脚本 | `python scripts/sim_cmd_check.py 9000 13`：`c-1` 周期 500 → `ok code=0 sample_period_ms=500` 且末 4 个遥测间隔 `[0.5, 0.5, 0.5, 0.501]`；`c-2` 周期 50 → `error code=2 ms 超出范围 100~10000`；`c-3` 阈值 36.5/85/1200 → `ok code=0 temp_high=36.5 humi_high=85 co2_high=1200`；`c-4` temp_high=99 → `error code=2 temp_high 超出范围 0~80`；`c-5` 未知命令 → `error code=1 未知命令：no_such_cmd`；5 项全部 ✓ |
+| ack 不入库 | 本轮测试后 `db_check.py`：`quick_check=ok`，总行数 1773、设备数仍是 3（只有 sim-01/02/03 上报过遥测，t-* 假设备与所有 cmd/ack 均不在 `telemetry` 表）；序号异常 0 |
+
+界面截图：`docs/screenshots/step7_control_success.png`（sim-01 周期 + 阈值两次成功）、
+`docs/screenshots/step7_sim_ack.png`（Simulator 侧：sim-01 周期 500、收到 ACK 2、日志回显 cmd_id）、
+`docs/screenshots/step7_timeout_pending.png`（等待 ack 状态）、
+`docs/screenshots/step7_retry_ok.png`（sim-02 超时 3001 ms + 第 2 次尝试成功 13 ms）、
+`docs/screenshots/step7_fake_devices.png`（四类假设备：成功 / 失败 code=2 / 超时 / 迟到忽略）、
+`docs/screenshots/step7_offline_reject.png`（离线设备被拒绝下发）。
 
 ## 数据持久化与历史查询（步骤6）
 
