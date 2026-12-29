@@ -36,6 +36,17 @@ void DeviceSession::closeSession()
         m_socket->abort();
 }
 
+bool DeviceSession::sendLine(const QByteArray &line)
+{
+    if (!m_socket || m_socket->state() != QAbstractSocket::ConnectedState)
+        return false;
+    const qint64 n = m_socket->write(line);
+    if (n != line.size())
+        return false;
+    m_socket->flush();
+    return true;
+}
+
 void DeviceSession::onReadyRead()
 {
     // 对端只发数据不发换行时防止内存无限增长

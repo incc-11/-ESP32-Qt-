@@ -22,6 +22,8 @@ public:
     void setDeviceId(const QString &deviceId) { m_deviceId = deviceId; }
     bool isRegistered() const { return !m_deviceId.isEmpty(); }
     void closeSession();
+    // 向设备写一帧（含结尾 '\n'）；连接不可用时返回 false
+    bool sendLine(const QByteArray &line);
 
 signals:
     void frameReceived(const QByteArray &line); // 一行完整报文（不含 '\n'）

@@ -55,8 +55,33 @@ struct TelemetryRow {
     }
 };
 
+// 一条下发命令的生命周期（步骤7）
+enum class CommandStatus {
+    Pending = 0,   // 已发出，等待设备 ack
+    Ok,            // ack status=ok
+    Error,         // ack status=error（code: 1 未知命令 / 2 参数越界 …）
+    Timeout,       // 超过时限未收到 ack
+    Failed         // 未真正发出（设备离线 / 发送失败 / 等待途中设备掉线）
+};
+
+// 命令记录：既用于内部等待表，也直接给命令记录表显示
+struct CommandRecord {
+    QString      cmdId;
+    QString      deviceId;
+    QString      name;            // 协议命令名，如 set_sample_period
+    QJsonObject  params;
+    CommandStatus status = CommandStatus::Pending;
+    int          code = -1;       // ack.code；未收到 ack 为 -1
+    QString      message;         // ack.msg 或本地失败/超时说明
+    qint64       sentMs = 0;
+    qint64       finishedMs = 0;  // 0 表示仍在等待
+    int          attempt = 1;     // 第几次尝试（“重试上次”递增）
+};
+
 Q_DECLARE_METATYPE(DeviceState)
 Q_DECLARE_METATYPE(TelemetryRecord)
 Q_DECLARE_METATYPE(TelemetryRow)
+Q_DECLARE_METATYPE(CommandStatus)
+Q_DECLARE_METATYPE(CommandRecord)
 
 #endif // TYPES_H

@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QHostAddress>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QJsonValue>
 #include <QTcpServer>
 
@@ -58,6 +59,26 @@ void DeviceServer::shutdown()
     qDeleteAll(m_sessions);
     m_sessions.clear();
     m_byId.clear();
+}
+
+void DeviceServer::sendCommand(const QString &cmdId, const QString &deviceId,
+                               const QString &name, const QJsonObject &params)
+{
+    if (!m_byId.contains(deviceId)) {
+        emit commandSendFailed(cmdId, deviceId, QStringLiteral("设备不在线或未注册"));
+        return;
+    }
+    DeviceSession *session = m_byId.value(deviceId);
+    if (!session) {
+        emit commandSendFailed(cmdId, deviceId, QStringLiteral("设备不在线或未注册"));
+        return;
+    }
+    const QByteArray frame = Protocol::makeCmd(cmdId, deviceId, name, params);
+    if (!session->sendLine(frame)) {
+        emit commandSendFailed(cmdId, deviceId, QStringLiteral("写入连接失败（可能已断开）"));
+        return;
+    }
+    emit rawTxLine(session->peerName(), frame);
 }
 
 void DeviceServer::onNewConnection()
@@ -169,11 +190,23 @@ void DeviceServer::onFrame(DeviceSession *session, const QByteArray &line)
         if (requireBound())
             emit note(QStringLiteral("收到 %1 的 event 报文（告警事件将在步骤8 处理）").arg(f.deviceId));
         break;
-    case Protocol::MsgType::Ack:
-        if (requireBound())
-            emit note(QStringLiteral("收到 %1 的 ack（cmd_id=%2，命令配对将在步骤7 实现）")
-                          .arg(f.deviceId, f.root.value(QStringLiteral("cmd_id")).toString()));
+    case Protocol::MsgType::Ack: {
+        if (!requireBound())
+            break;
+        const QJsonObject &o = f.root;
+        const QString cmdId = o.value(QStringLiteral("cmd_id")).toString();
+        const QString status = o.value(QStringLiteral("status")).toString();
+        if (status != QLatin1String("ok") && status != QLatin1String("error")) {
+            emit badFrame(peer, QStringLiteral("ack 的 status 只能是 ok/error（实际 '%1'）").arg(status));
+            break;
+        }
+        const bool ok = (status == QLatin1String("ok"));
+        const int code = o.value(QStringLiteral("code")).toInt(ok ? 0 : -1);
+        const QString msg = o.value(QStringLiteral("msg")).toString();
+        const qint64 ts = static_cast<qint64>(o.value(QStringLiteral("ts")).toDouble(0));
+        emit ackReceived(cmdId, f.deviceId, ok, code, msg, ts);
         break;
+    }
     case Protocol::MsgType::Cmd:
         emit badFrame(peer, QStringLiteral("设备侧不应上送 cmd 报文（方向错误）"));
         break;
