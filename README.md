@@ -13,7 +13,7 @@
 | 2 | NetThread 接入（分帧→解析→结构化）+ 设备注册表 + 心跳超时判离线 | ✅ 已完成 |
 | 3 | 首页设备列表（Model/View + 排序 + 状态灯 + 离线原因） | ✅ 已完成 |
 | 4 | 设备模拟器 Simulator（3 节点 + 故障注入 + cmd 应答） | ✅ 已完成 |
-| 5 | 实时数值卡片 + Qt Charts 曲线 | 待做 |
+| 5 | 实时数值卡片 + Qt Charts 曲线（时间窗 / 暂停 / 跟随选中设备） | ✅ 已完成 |
 | 6 | SQLite 入库 + 历史查询 + 导出 CSV | 待做 |
 | 7 | 采样配置下发与 ACK / 超时 | 待做 |
 | 8 | 告警规则与告警中心 | 待做 |
@@ -29,16 +29,18 @@ common/                   设备端与 Qt 端共用代码
   linebuffer.h            字节流 → 行的分帧缓冲（半包/超长/溢出规则），Monitor 与 Simulator 共用
   common.pri              被 Monitor.pro / Simulator.pro include
 docs/protocol.md          协议字段、示例、会话与序号约定
-docs/screenshots/         各步骤验收截图（步骤3：设备表在线/离线两张）
+docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线）
 monitor/                  Qt 监控终端
   Monitor.pro
   main.cpp
-  mainwindow.h / .cpp     主窗口：上=设备表（QTableView + 代理排序），下=通信日志
+  mainwindow.h / .cpp     主窗口：上=实时监控面板，下左=设备表，下右=通信日志
   core/types.h            DeviceState / TelemetryRecord（跨线程传递的结构体）
   core/deviceregistry.h/.cpp  设备注册表：在线状态、lastSeen、心跳超时、seq 连续性、deviceUpdated 节流刷新
+  core/telemetrystore.h/.cpp  遥测历史缓冲：按设备存定长采样（1200 点）+ 指标元信息（名称/单位/颜色/小数位）
   net/devicesession.h/.cpp    一条连接：按 '\n' 分帧（半包/粘包/超长保护）
   net/deviceserver.h/.cpp     QTcpServer + 解析分发 + 转发注册表事件
   model/devicetablemodel.h/.cpp  设备表模型（QAbstractTableModel）：7+1 列、状态灯、排序键、离线原因
+  ui/telemetrypanel.h/.cpp    实时监控面板：4 张数值卡片 + 4 张 QChart 曲线、时间窗、暂停、200 ms 刷新
 simulator/                设备模拟器（独立子工程，产出 bin/Simulator.exe）
   Simulator.pro
   main.cpp                命令行参数解析（--host/--port/--nodes/--period/--start）
@@ -57,10 +59,12 @@ bin/                      可执行文件输出目录（已 gitignore）
 ```
 主线程（UI）                     NetThread（QThread）
 MainWindow  <── queued signals ──  DeviceServer
- ├─ DeviceTableModel (QAbstractTableModel)     ├─ QTcpServer
- ├─ QSortFilterProxyModel (排序/排序键)         ├─ DeviceSession × N  (分帧)
- ├─ QTableView (设备表)                         └─ DeviceRegistry     (在线状态/心跳扫描/seq)
- └─ QPlainTextEdit (通信日志)                        ↑ 解析后的 TelemetryRecord / 事件
+ ├─ TelemetryStore  (定长历史缓冲)             ├─ QTcpServer
+ │    └─ TelemetryPanel (卡片 + 4×QChart)      ├─ DeviceSession × N  (分帧)
+ ├─ DeviceTableModel (QAbstractTableModel)     └─ DeviceRegistry     (在线状态/心跳扫描/seq)
+ ├─ QSortFilterProxyModel (排序/排序键)              ↑ 解析后的 TelemetryRecord / 事件
+ ├─ QTableView (设备表)
+ └─ QPlainTextEdit (通信日志)
 ```
 
 - 网络线程里只做"收字节 → 分帧 → 解析 → 更新状态 → 发信号"，不碰任何控件；
@@ -70,7 +74,7 @@ MainWindow  <── queued signals ──  DeviceServer
 ## 构建环境
 
 - Qt 5.12.11（MinGW 7.3.0 64-bit），Qt Creator 或命令行
-- 模块：`core gui widgets network`（后续步骤会加 `sql charts`，可选 `serialport`）
+- 模块：`core gui widgets network charts`（后续步骤会加 `sql`，可选 `serialport`）
 - C++11
 
 ### Qt Creator
@@ -133,7 +137,7 @@ mingw32-make SHELL=cmd.exe -j4
 | 暂停遥测 | 停发 `telemetry`（心跳照发） | 仍在线，数值不再更新 |
 | 暂停心跳 | 停发 `heartbeat` | 12 s 后 `[offline] 心跳超时…`，恢复后自动 `[online]` |
 
-### 步骤4 验证（当前）
+### 步骤4 验证（保留）
 
 1. 启动 Monitor 与 Simulator（见上），Monitor 设备表出现 3 行绿色"在线"，日志持续滚动 `[data] sim-0x seq=…`，状态栏 `连接 3 ｜ 在线 3/3`。
 2. 依次点击故障注入按钮，对应日志见上表；实测记录：
@@ -146,9 +150,59 @@ mingw32-make SHELL=cmd.exe -j4
 
 界面截图：`docs/screenshots/step4_simulator.png`、`docs/screenshots/step4_monitor_with_simulator.png`。
 
-### 界面布局（步骤3）
+## 实时监控面板（步骤5）
 
-窗口上下分为两块（`QSplitter`，可拖动）：上面是**设备表**，下面是**通信日志**（步骤2 的日志保留，方便对照原始报文）。
+### 界面布局（当前）
+
+主窗口用 `QSplitter` 分成上下两块，下块再左右切分：
+
+```
+┌───────────────────────── 实时监控面板（TelemetryPanel） ─────────────────────────┐
+│ 实时监控  当前设备：sim-01 ● 在线                        时间窗 [1 分钟 ▾] [暂停曲线] │
+│ ┌── 温度 26.0 ℃ ──┐ ┌── 湿度 51.7 % ──┐ ┌── 光照 1162 lx ──┐ ┌── CO₂ 629 ppm ──┐│
+│ └─────────────────┘ └────────────────┘ └──────────────────┘ └─────────────────┘│
+│ ┌─ 温度(℃) 曲线 ───┐ ┌─ 湿度(%) 曲线 ──┐ ┌─ 光照(lx) 曲线 ──┐ ┌─ CO₂(ppm) 曲线 ─┐│
+│ └──────────────────┘ └─────────────────┘ └──────────────────┘ └─────────────────┘│
+├───────────── 设备表（8 列，选中行决定上方显示哪台设备） ─────────────┬─ 通信日志 ─┤
+└──────────────────────────────────────────────────────────────────────┴──────────┘
+```
+
+- **一指标一图**：温度 ~25、光照 ~800，量纲差几十倍，挤在一根 Y 轴上温度会被压成直线，所以 4 路各一张 `QChartView`，各自一根 `QValueAxis`；
+- **卡片**：左侧 4 px 指标色条 + 26 px 大数字 + 单位 + 小字"更新 HH:mm:ss · 窗口 min~max"；大数字取最新采样（不受时间窗影响），范围取窗口内部；
+- **数值格式化**：温湿度 1 位小数，光照/CO₂ 取整（`metricDecimals` 统一控制）；
+- **X 轴**：`QDateTimeAxis` 固定为"当前时刻 − 时间窗 ~ 当前时刻"（滑动窗口）；1 分钟窗显示 `HH:mm:ss`，5/10 分钟窗显示 `HH:mm`；
+- **Y 轴**：有数据时按窗口内最值加 12% 余量再取整到 1/2/5×10ⁿ 的"好读"刻度（`niceRange`），无数据时用各指标默认量程（15~40 / 20~90 / 0~1200 / 300~1200）；
+- **时间窗**：`1 分钟 / 5 分钟 / 10 分钟` 下拉框，切换后立即重绘并恢复刷新；
+- **暂停曲线**：点一下冻结曲线与卡片（坐标轴也停住），窗口日志与后台收数照常；再点恢复，期间数据一次补齐。切换设备或改时间窗会自动恢复刷新；
+- **跟随选中行**：设备表 `currentRowChanged` → `MainWindow::onCurrentDeviceChanged` → `TelemetryPanel::setDevice()`，曲线只显示该设备；设备离线时曲线保留最后一次，头部状态变红显示离线原因；
+- **刷新节流**：`QTimer` 200 ms 轮询 `TelemetryStore`，不是每条遥测都重绘；`QChart::NoAnimation` + `QLineSeries::replace(QVector<QPointF>)` 整体替换数据点；
+- **历史缓冲**：`TelemetryStore` 每设备一条定长序列，最多 1200 点（1 Hz 约 20 分钟，覆盖 10 分钟窗），超出从头部丢弃；缺失或非数值的指标 `valid=false`，曲线跳过该点而不是补 0；
+- **线程**：`TelemetryStore` 与面板都在主线程，NetThread 发来的 `telemetryReceived` 经队列连接调用 `addRecord`，面板只读不写。
+
+### 步骤5 验证（当前）
+
+```bash
+export PATH="/c/Qt/Qt5.12.11/5.12.11/mingw73_64/bin:$PATH"
+./bin/Monitor.exe 9000
+./bin/Simulator.exe --host 127.0.0.1 --port 9000 --nodes 3 --period 1000 --start
+```
+
+实测记录（3 节点 1 Hz 运行约 5 分钟，期间用鼠标点表格/按钮/下拉框）：
+
+| 操作 | 结果 |
+|---|---|
+| 设备陆续上线 | 第一台上线自动选中；设备表选中行高亮（浅蓝），面板头部显示 `当前设备：sim-0x ● 在线` |
+| 观察 1 分钟窗 | 4 张卡片每秒更新大数字与"更新 HH:mm:ss · 窗口 min~max"，曲线从左向右填充完整窗口；状态栏 `帧 84 ｜ 非法 0` |
+| 点击 sim-01 行 | 面板切到 sim-01（温度 23.9 ℃、湿度 55.0 %、光照 1158 lx、CO₂ 624 ppm），曲线与横轴随即重绘 |
+| 点击「暂停曲线」 | 按钮变「继续曲线」，卡片停在 `更新 11:33:01`、坐标轴停在 11:33:02；3 秒后再截屏，卡片+曲线区域**逐像素相同**（`ImageChops` 比对通过），而日志继续滚动到 11:33:03、设备离线/在线照常更新 |
+| 再点「继续曲线」 | 数据立即补上（温度 22.7 → 21.5），曲线恢复 |
+| 时间窗切到 5 分钟 | 横轴变成 11:27~11:32、刻度 `HH:mm`，已积累的 5 分钟数据整段铺开 |
+| 暂停期间 sim-03 断线 | 头部状态由 `● 在线` 变 `○ 离线：连接断开`（红字），曲线保持冻结，恢复后 sim-03 重连自动回到 `● 在线` |
+
+界面截图：`docs/screenshots/step5_realtime_1min.png`（1 分钟窗）、
+`docs/screenshots/step5_paused.png`（暂停曲线）、`docs/screenshots/step5_window_5min.png`（5 分钟窗）。
+
+### 界面布局（步骤3/4 设备表与日志，保留）
 
 设备表 8 列：`状态（灯+文字）｜设备 ID｜固件｜传感器｜对端地址｜最近序号｜最后活跃｜离线原因`。
 
@@ -162,7 +216,7 @@ mingw32-make SHELL=cmd.exe -j4
 界面验收截图：`docs/screenshots/step3_devices_online.png`（3 台接入，其中 1 台已断开）、
 `docs/screenshots/step3_devices_offline.png`（sim-03 心跳超时离线）。
 
-### 步骤3：设备表验证（当前）
+### 步骤3：设备表验证（保留）
 
 ```bash
 ./bin/Monitor.exe 9000
