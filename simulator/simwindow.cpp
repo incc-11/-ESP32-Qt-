@@ -195,6 +195,8 @@ void SimWindow::buildUi()
     m_btnPauseTel->setCheckable(true);
     m_btnPauseHb = new QPushButton(QStringLiteral("暂停心跳"), faultBox);
     m_btnPauseHb->setCheckable(true);
+    m_btnIgnoreAck = new QPushButton(QStringLiteral("忽略下次 cmd"), faultBox);
+    m_btnIgnoreAck->setToolTip(QStringLiteral("收到下一条 cmd 时不执行也不回 ack，用于验证监控端 3 s 超时与重试"));
 
     faultRow->addWidget(m_btnBadJson);
     faultRow->addWidget(m_btnHalfPacket);
@@ -203,8 +205,9 @@ void SimWindow::buildUi()
     faultRow->addSpacing(12);
     faultRow->addWidget(m_btnPauseTel);
     faultRow->addWidget(m_btnPauseHb);
+    faultRow->addWidget(m_btnIgnoreAck);
     faultRow->addStretch(1);
-    QLabel *tip = new QLabel(QStringLiteral("注入只影响下一次上报；半包会在 300 ms 后补上后半段"), faultBox);
+    QLabel *tip = new QLabel(QStringLiteral("注入只影响下一次上报；忽略 cmd 会让监控端 3 s 后判超时"), faultBox);
     tip->setStyleSheet(QStringLiteral("color: #6b7280;"));
     faultRow->addWidget(tip);
     root->addWidget(faultBox);
@@ -232,6 +235,7 @@ void SimWindow::buildUi()
     connect(m_btnDrop, &QPushButton::clicked, this, &SimWindow::onInjectDrop);
     connect(m_btnPauseTel, &QPushButton::toggled, this, &SimWindow::onTogglePauseTelemetry);
     connect(m_btnPauseHb, &QPushButton::toggled, this, &SimWindow::onTogglePauseHeartbeat);
+    connect(m_btnIgnoreAck, &QPushButton::clicked, this, &SimWindow::onInjectIgnoreAck);
 
     updateButtons();
 }
@@ -415,6 +419,7 @@ void SimWindow::updateButtons()
     m_btnDrop->setEnabled(hasNode);
     m_btnPauseTel->setEnabled(hasNode);
     m_btnPauseHb->setEnabled(hasNode);
+    m_btnIgnoreAck->setEnabled(hasNode);
 }
 
 void SimWindow::onInjectBadJson()
@@ -439,6 +444,12 @@ void SimWindow::onInjectDrop()
 {
     if (NodeSim *n = selectedNode())
         n->dropNow();
+}
+
+void SimWindow::onInjectIgnoreAck()
+{
+    if (NodeSim *n = selectedNode())
+        n->injectIgnoreAck();
 }
 
 void SimWindow::onTogglePauseTelemetry(bool on)

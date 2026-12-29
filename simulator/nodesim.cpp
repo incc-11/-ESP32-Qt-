@@ -15,6 +15,22 @@ const int kHeartbeatMs = 5000;   // 心跳周期（与协议约定一致：5 s �
 const int kRetryDelayMs = 3000;  // 断开/失败后重连间隔
 const int kMinPeriodMs = 100;
 const int kMaxPeriodMs = 10000;
+
+// 阈值参数的合法范围（与监控端 CommandManager::specs 对齐）
+const double kMinTempHigh = 0.0;
+const double kMaxTempHigh = 80.0;
+const double kMinHumiHigh = 20.0;
+const double kMaxHumiHigh = 100.0;
+const double kMinCo2High  = 400.0;
+const double kMaxCo2High  = 5000.0;
+
+QString fmtNum(double v)
+{
+    if (v == static_cast<double>(qRound64(v)))
+        return QString::number(qRound64(v));
+    QString s = QString::number(v, 'f', 1);
+    return s;
+}
 } // namespace
 
 NodeSim::NodeSim(const Profile &profile, QObject *parent)
@@ -255,6 +271,15 @@ void NodeSim::handleCmd(const QJsonObject &root)
     const QString name = root.value(QStringLiteral("name")).toString();
     const QJsonObject params = root.value(QStringLiteral("params")).toObject();
 
+    // 故障注入：模拟设备没收到/没处理命令，不回 ack（用于验证监控端 3 s 超时与重发）
+    if (m_ignoreAckOnce) {
+        m_ignoreAckOnce = false;
+        setLastEvent(QStringLiteral("已注入：忽略 cmd[%1]（不回 ack）").arg(cmdId));
+        emit log(QStringLiteral("%1 ← cmd[%2] %3：故障注入生效，不执行也不回 ack")
+                     .arg(m_profile.deviceId, cmdId, name));
+        return;
+    }
+
     bool ok = false;
     int code = 0;
     QString msg;
@@ -268,6 +293,33 @@ void NodeSim::handleCmd(const QJsonObject &root)
             ok = true;
             msg = QStringLiteral("sample_period_ms=%1").arg(ms);
             applyPeriod(ms);
+        }
+    } else if (name == QLatin1String("set_threshold")) {
+        const QJsonValue tv = params.value(QStringLiteral("temp_high"));
+        const QJsonValue hv = params.value(QStringLiteral("humi_high"));
+        const QJsonValue cv = params.value(QStringLiteral("co2_high"));
+        if (!tv.isDouble() || !hv.isDouble() || !cv.isDouble()) {
+            code = 2;
+            msg = QStringLiteral("缺少或非法阈值参数（temp_high/humi_high/co2_high 需为数值）");
+        } else if (tv.toDouble() < kMinTempHigh || tv.toDouble() > kMaxTempHigh) {
+            code = 2;
+            msg = QStringLiteral("temp_high 超出范围 %1~%2")
+                      .arg(fmtNum(kMinTempHigh), fmtNum(kMaxTempHigh));
+        } else if (hv.toDouble() < kMinHumiHigh || hv.toDouble() > kMaxHumiHigh) {
+            code = 2;
+            msg = QStringLiteral("humi_high 超出范围 %1~%2")
+                      .arg(fmtNum(kMinHumiHigh), fmtNum(kMaxHumiHigh));
+        } else if (cv.toDouble() < kMinCo2High || cv.toDouble() > kMaxCo2High) {
+            code = 2;
+            msg = QStringLiteral("co2_high 超出范围 %1~%2")
+                      .arg(fmtNum(kMinCo2High), fmtNum(kMaxCo2High));
+        } else {
+            m_tempHigh = tv.toDouble();
+            m_humiHigh = hv.toDouble();
+            m_co2High = cv.toDouble();
+            ok = true;
+            msg = QStringLiteral("temp_high=%1 humi_high=%2 co2_high=%3")
+                      .arg(fmtNum(m_tempHigh), fmtNum(m_humiHigh), fmtNum(m_co2High));
         }
     } else {
         code = 1;
@@ -434,6 +486,12 @@ void NodeSim::dropNow()
     setLastEvent(QStringLiteral("手动断线（故障注入）"));
     emit log(QStringLiteral("%1 手动断线").arg(m_profile.deviceId));
     m_socket->abort();
+}
+
+void NodeSim::injectIgnoreAck()
+{
+    m_ignoreAckOnce = true;
+    emit log(QStringLiteral("%1 下一次收到的 cmd 将被忽略（不回 ack）").arg(m_profile.deviceId));
 }
 
 void NodeSim::setPauseTelemetry(bool on)

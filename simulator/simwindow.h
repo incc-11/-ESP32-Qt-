@@ -43,6 +43,7 @@ private slots:
     void onInjectDrop();
     void onTogglePauseTelemetry(bool on);
     void onTogglePauseHeartbeat(bool on);
+    void onInjectIgnoreAck();
 
 private:
     void buildUi();
@@ -67,6 +68,7 @@ private:
     QPushButton *m_btnDrop = nullptr;
     QPushButton *m_btnPauseTel = nullptr;
     QPushButton *m_btnPauseHb = nullptr;
+    QPushButton *m_btnIgnoreAck = nullptr;
 
     QVector<NodeSim *> m_nodes;
     bool m_running = false;

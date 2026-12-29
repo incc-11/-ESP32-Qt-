@@ -36,7 +36,10 @@ public:
     void stop();
     void setAutoReconnect(bool on) { m_autoReconnect = on; }
     void setPeriodMs(int ms);           // 采样周期（界面或 cmd 均可改）
-    int  periodMs() const { return m_periodMs; }
+    int periodMs() const { return m_periodMs; }
+    double tempHigh() const { return m_tempHigh; }
+    double humiHigh() const { return m_humiHigh; }
+    double co2High() const { return m_co2High; }
 
     // ---- 状态（界面读取）----
     QString deviceId() const { return m_profile.deviceId; }
@@ -59,6 +62,7 @@ public:
     void dropNow();                // 立即断开连接（测试离线判定与重连）
     void setPauseTelemetry(bool on);
     void setPauseHeartbeat(bool on);
+    void injectIgnoreAck();        // 下一次收到的 cmd 只记录不执行也不回 ack（测试监控端 3 s 超时）
 
 signals:
     void updated();                // 状态/数值变化（界面刷新一行）
@@ -111,8 +115,14 @@ private:
     bool m_badJsonOnce = false;
     bool m_halfPacketOnce = false;
     bool m_dupSeqOnce = false;
+    bool m_ignoreAckOnce = false;
     bool m_pauseTelemetry = false;
     bool m_pauseHeartbeat = false;
+
+    // 告警阈值（步骤7 可由 cmd set_threshold 修改，步骤8 用于生成 event）
+    double m_tempHigh = 35.0;
+    double m_humiHigh = 80.0;
+    double m_co2High = 1000.0;
 
     // 传感器数据与随机游走内部状态
     double m_temp = 24.0;
