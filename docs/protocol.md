@@ -53,3 +53,26 @@
 | 其它 | — | — | `status:"error", code:1, msg:"未知命令：…"` |
 
 `ack` 的 `code`：0 成功、1 未知命令、2 参数越界（后续步骤新增命令时沿用此约定）。
+
+## 入库字段映射（步骤6，SQLite）
+
+`telemetry` 消息通过校验后，由 `Storage` 转成 `TelemetryRow` 写入 SQLite 表 `telemetry`：
+
+| 报文/字段 | 表列 | 说明 |
+|---|---|---|
+| `device_id` | `device_id` | 已通过 hello 绑定的设备标识 |
+| `telemetry.seq` | `seq` | 原值入库，不修正、不去重；seq 跳变/重复由 `DeviceRegistry` 检测并写日志 |
+| `telemetry.ts` | `dev_ts` | 设备上报的秒级时间戳 |
+| 监控端收到时刻 | `recv_ms` | 本地毫秒时间戳，历史筛选/排序以它为准 |
+| `payload.temp` | `temp` | 仅当字段存在且为 JSON 数值时写入；缺失/非数值 → NULL |
+| `payload.humi` | `humi` | 同上 |
+| `payload.light` | `light` | 同上 |
+| `payload.co2` | `co2` | 同上 |
+| `payload` 整体 | `payload` | 紧凑 JSON 原样保存（含未知字段），用于追溯 |
+
+约定：
+
+- 丢失指标写 `NULL` 而不是 0，查询与导出时能区分"没报"和"报了 0"；
+- `heartbeat`、`hello`、`ack` 不入 `telemetry` 表（只有 `telemetry` 落库）；
+- 序号异常（跳过/重复/回退）的报文同样入库 —— 异常本身有日志记录，原始数据保持完整便于复盘；
+- 设备重连后 `seq` 从 1 重新开始，属于正常"重启"，报表/脚本按"seq 回到 1"识别而不是当作序号异常。
