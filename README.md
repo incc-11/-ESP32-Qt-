@@ -19,6 +19,7 @@
 | 8 | 告警规则与告警中心（迟滞 / 双通道去重 / 确认 / SQLite 告警历史） | ✅ 已完成 |
 | 9 | 通信日志页 + 通信质量统计（结构化报文日志 / 筛选 / 暂停 / 详情 / CSV 导出 + 6 项 KPI 与设备质量表） | ✅ 已完成 |
 | 10 | Release 打包、README、测试证据、报告与演示视频 | 待做 |
+| 拓展 | ESP32-S3 实板接入（`firmware/esp32`：真实 TCP NDJSON 协议 + 模拟数据 + 2.8" 本地显示界面，联手机热点） | ✅ 已实现（`pio run` 编译通过，待上板烧录） |
 
 ## 目录结构
 
@@ -29,6 +30,7 @@ common/                   设备端与 Qt 端共用代码
   linebuffer.h            字节流 → 行的分帧缓冲（半包/超长/溢出规则），Monitor 与 Simulator 共用
   common.pri              被 Monitor.pro / Simulator.pro include
 docs/protocol.md          协议字段、示例、会话与序号约定、入库字段映射、命令下发与应答约定
+docs/firmware.md          ESP32-S3 实板固件说明（板卡与引脚、配置、编译烧录、热点设置、显示界面、上板验收清单、排查）
 docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线、步骤6 历史查询、步骤7 命令下发、步骤8 告警与告警中心、步骤9 通信日志与通信质量）
 monitor/                  Qt 监控终端
   Monitor.pro
@@ -71,6 +73,11 @@ scripts/                  验证脚本（不依赖模拟器 GUI）
   fake_alarm_device.py    步骤8：固定温度序列的假设备 hys-01，验证迟滞/峰值/设备事件/去重
   alarm_check.py          步骤8：读取 SQLite alarms 表（状态/级别/峰值/阈值/时间/采样数），支持 --json
   comm_probe.py           步骤9：通信质量探针 probe-01（跳号/重复/乱序/非法 JSON/断开重连/心跳超时 + 可选 cmd→ack），核对通信日志页口径
+firmware/esp32/           ESP32-S3 实板固件（PlatformIO + Arduino 框架，独立工程，已 gitignore .pio 与 config.h）
+  platformio.ini          板卡 N16R8 / huge_app 分区 / TFT_eSPI 引脚与 ILI9341 驱动宏 / 库依赖
+  include/config.example.h  热点名密码、电脑 IP、设备 ID 配置示例（复制为 config.h）
+  src/main.cpp            Wi-Fi STA + TCP NDJSON 客户端、模拟传感器（同 NodeSim 算法）、cmd→ack、threshold 事件
+  src/display.h / .cpp    2.8" 240×320 本地显示界面（TFT_eSPI：状态行 + 四张指标卡 + 页脚，只重绘变化区域）
 bin/                      可执行文件输出目录（已 gitignore）；运行时数据库在 bin/data/monitor.db
 ```
 
@@ -200,6 +207,21 @@ mingw32-make SHELL=cmd.exe -j4
 3. 不经过 Monitor 验证 `cmd`：`python scripts/fake_monitor.py 16`（先用 `taskkill /IM Monitor.exe` 停掉监控端，模拟器会每 3 s 重试接入）。实测：`ack c-test-1 ok 0 sample_period_ms=500`、`ack c-test-2 error 1 未知命令：no_such_cmd`，且 sim-01 的遥测间隔从 `1.0 s` 变为 `0.5 s`。
 
 界面截图：`docs/screenshots/step4_simulator.png`、`docs/screenshots/step4_monitor_with_simulator.png`。
+
+## 真实 ESP32-S3 开发板接入（firmware/esp32）
+
+> 状态：固件已通过 `pio run` 编译（RAM 15.1% / Flash 32.3%，`firmware.bin` 1,028,352 字节），**尚未上板烧录与联调**（板子未接电脑）。完整说明、引脚表、排查与上板验收清单见 `docs/firmware.md`。
+
+- **板卡**：LCDWiki 2.8inch ESP32-S3 Display（ES3C28P，标签 FBBA0125002）——ESP32-S3 N16R8（16 MB Flash + 8 MB OPI PSRAM）、2.8" 240×320 IPS ILI9341（4 线 SPI）、FT6336G 电容触摸、2.4 GHz Wi-Fi、Type-C、TF 卡槽、扬声器座。
+- **接入方式**：设备端作为 TCP 客户端连手机 2.4 GHz 热点，再主动连接电脑 `Monitor.exe` 的 `9000` 端口，按 `docs/protocol.md` 收发 NDJSON。**Monitor 零代码改动**：设备以 `esp32-01` 自动出现在设备表 / 实时曲线 / 历史库 / 设备控制 / 告警中心 / 通信质量统计中。
+- **固件行为**（与 `Simulator` 的 `NodeSim` 对齐）：`hello → telemetry（默认 1000 ms，可由 set_sample_period 修改并真正切换定时器）→ heartbeat（5 s）`；`set_sample_period`（100~10000 整数）与 `set_threshold`（0~80 / 20~100 / 400~5000）回 `ack`，未知命令 `code=1`、参数越界 `code=2`；每次遥测后按阈值 + 回差评估 `threshold active/cleared` 事件（回差 0.5 ℃ / 2 % / 50 ppm，严重余量 3 ℃ / 8 % / 300 ppm）；断线 3 s 重连、Wi-Fi 掉线 10 s 重试、每次新连接 `telemetry.seq` 从 1 重新计数。
+- **传感器说明**：板子没有环境传感器且暂无外接模块，`temp/humi/light/co2` 由固件按与 `NodeSim`（sim-01 人设）相同的算法在板子上实时模拟；网络、协议、命令应答、阈值事件与本地显示是真实运行的。屏幕页脚固定标注 `local UI | sensor feed: simulated`，报告与答辩请如实说明；以后接实体传感器只需替换 `stepData()` 读数来源并把 `UiState::simulated` 置 `false`。
+- **本地显示界面**（TFT_eSPI + ILI9341，240×320 竖屏，ASCII 文案不占中文字库）：标题 `ESP32-S3 NODE` + 设备 ID；状态行 `WiFi <ip>`（未连上显示 `WiFi connecting..`）与 `TCP ON / TCP --`；四张指标卡 `TEMP/HUMI/LIGHT/CO2` 大号数值 + `lim` 阈值（超阈值变红显示 `OVER`）；页脚 `seq/period/ack`、`ALM T>… H>… CO2>…` 生效阈值、`peer host:port` 与 RSSI、`local UI | sensor feed: simulated`。200 ms 刷新一次但只重绘发生变化的文本区域。
+- **引脚**（来自《引脚资料.docx》/ LCDWiki Wiki，详见 `docs/firmware.md`）：LCD `CS=10 / DC=46 / SCK=12 / MOSI=11 / MISO=13 / RST=EN / BL=45`；调试日志同时写 USB CDC（Type-C，GPIO19/20）与 UART0（TX=43 / RX=44，4P 串口座）；触摸（16/15/18/17）、音频、SD 卡、RGB 灯、扩展口（GPIO2/3/14/21）本固件未使用。
+- **配置**：`cp firmware/esp32/include/config.example.h firmware/esp32/include/config.h`，填手机热点名/密码（热点需 2.4 GHz）与电脑在热点下的 IPv4（`ipconfig`，Android 热点常见 `192.168.43.x`、iPhone `172.20.10.x`、Windows 移动热点 `192.168.137.1`）；`config.h` 已加入 `.gitignore`。
+- **构建 / 烧录**：`python -m platformio run -d firmware/esp32`（编译，首次约 1 分钟、增量约 30 s）；`-t upload` 烧录（Type-C 数据线；自动下载不生效时按住 BOOT 点按 RESET 再松开）；`python -m platformio device monitor -d firmware/esp32 -b 115200` 看串口日志。
+- **环境备注**：中文用户名会让链接器找不到 `esp32s3.peripherals.ld`（路径乱码）；PlatformIO 核心目录已移到 `C:\pio` 并设置了用户环境变量 `PLATFORMIO_CORE_DIR=C:\pio`，平台解析为 `espressif32 9.0.0`（Arduino core 3.x）、`TFT_eSPI 2.5.43`、`ArduinoJson 6.21.6`。换机器时核心目录与工程路径保持纯英文，或 `subst` 映射盘符。
+- **已验证 / 未验证**：已验证 = 编译链接通过（仅 1 条"缺少 config.h"提示与 core 头文件自带警告）、帧格式与 `common/protocol.cpp` / `NodeSim` 逐字段核对一致；未验证 = 上板烧录、屏幕显示、与 Monitor 的真实联调（待板子接电脑后按 `docs/firmware.md` 验收清单逐项过）。
 
 ## 通信日志页与通信质量统计（步骤9）
 
