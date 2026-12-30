@@ -44,6 +44,8 @@ signals:
     void ackReceived(const QString &cmdId, const QString &deviceId, bool ok, int code,
                      const QString &msg, qint64 tsSec);
     void commandSendFailed(const QString &cmdId, const QString &deviceId, const QString &reason);
+    // 设备事件（步骤8）：event 报文校验通过后上报，由主线程的 AlarmManager 决定是否建告警
+    void eventReceived(const DeviceEvent &event);
 
     // 业务层事件（转发自 DeviceRegistry）
     void deviceOnline(const DeviceState &state);

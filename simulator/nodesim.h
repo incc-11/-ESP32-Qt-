@@ -63,6 +63,9 @@ public:
     void setPauseTelemetry(bool on);
     void setPauseHeartbeat(bool on);
     void injectIgnoreAck();        // 下一次收到的 cmd 只记录不执行也不回 ack（测试监控端 3 s 超时）
+    // 传感器故障演练（步骤8）：主动上报 event sensor_fault active / cleared（立即发送）
+    void setSensorFault(bool on);
+    bool sensorFault() const { return m_sensorFault; }
 
 signals:
     void updated();                // 状态/数值变化（界面刷新一行）
@@ -91,6 +94,12 @@ private:
     void stepData();
     void initData();
     double randUnit() const;       // [0,1)
+    // 事件上报：event=threshold（越限/恢复，按自身阈值+回差）/ sensor_fault（故障注入）
+    void sendEventFrame(const QString &event, const QString &state, const QString &level,
+                        const QString &metric, bool hasValue, double value,
+                        bool hasThreshold, double threshold, const QString &msg);
+    void evalThresholdEvent(const QString &metric, double value, double high, double hyst,
+                            double critMargin, bool &activeFlag);
 
     Profile m_profile;
     QTcpSocket *m_socket = nullptr;
@@ -118,6 +127,13 @@ private:
     bool m_ignoreAckOnce = false;
     bool m_pauseTelemetry = false;
     bool m_pauseHeartbeat = false;
+    bool m_sensorFault = false;    // 传感器故障演练状态（手动开关，不随重连复位）
+
+    // 设备侧阈值事件状态（步骤8）：每个指标只在越过/回落时各发一次 event，避免每帧刷屏
+    qint64 m_eventSeq = 0;
+    bool m_evtTempActive = false;
+    bool m_evtHumiActive = false;
+    bool m_evtCo2Active = false;
 
     // 告警阈值（步骤7 可由 cmd set_threshold 修改，步骤8 用于生成 event）
     double m_tempHigh = 35.0;

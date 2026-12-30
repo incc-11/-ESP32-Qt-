@@ -51,6 +51,8 @@ QByteArray makeCmd(const QString &cmdId, const QString &deviceId, const QString 
                    const QJsonObject &params, qint64 seq = 0);
 QByteArray makeAck(const QString &cmdId, const QString &deviceId, bool ok, int code,
                    const QString &msg, qint64 tsSec);
+// 设备事件：fields 可含 event / state / level / metric / value / threshold / msg（步骤8）
+QByteArray makeEvent(const QString &deviceId, qint64 seq, qint64 tsSec, const QJsonObject &fields);
 
 } // namespace Protocol
 

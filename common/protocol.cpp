@@ -165,4 +165,14 @@ QByteArray makeAck(const QString &cmdId, const QString &deviceId, bool ok, int c
     return toLine(o);
 }
 
+QByteArray makeEvent(const QString &deviceId, qint64 seq, qint64 tsSec, const QJsonObject &fields)
+{
+    QJsonObject o = base(QStringLiteral("event"), deviceId);
+    o.insert(QStringLiteral("seq"), seq);
+    o.insert(QStringLiteral("ts"), tsSec);
+    for (auto it = fields.constBegin(); it != fields.constEnd(); ++it)
+        o.insert(it.key(), it.value());
+    return toLine(o);
+}
+
 } // namespace Protocol

@@ -31,6 +31,28 @@ QString fmtNum(double v)
     QString s = QString::number(v, 'f', 1);
     return s;
 }
+
+QString metricName(const QString &metric)
+{
+    if (metric == QLatin1String("temp"))
+        return QStringLiteral("温度");
+    if (metric == QLatin1String("humi"))
+        return QStringLiteral("湿度");
+    if (metric == QLatin1String("co2"))
+        return QStringLiteral("CO₂");
+    return metric;
+}
+
+QString metricUnitText(const QString &metric)
+{
+    if (metric == QLatin1String("temp"))
+        return QStringLiteral("℃");
+    if (metric == QLatin1String("humi"))
+        return QStringLiteral("%");
+    if (metric == QLatin1String("co2"))
+        return QStringLiteral("ppm");
+    return QString();
+}
 } // namespace
 
 NodeSim::NodeSim(const Profile &profile, QObject *parent)
@@ -180,6 +202,11 @@ void NodeSim::onConnected()
     m_retryTimer->stop();
     m_telSeq = 0; // 新会话：telemetry 序号从 1 重新开始
     m_hbSeq = 0;
+    m_eventSeq = 0;
+    // 新会话重新评估阈值事件：若仍越限，下一帧遥测后会重新上报 active（监控端本地规则会自行去重）
+    m_evtTempActive = false;
+    m_evtHumiActive = false;
+    m_evtCo2Active = false;
 
     static const QStringList kSensors = {QStringLiteral("temp"), QStringLiteral("humi"),
                                          QStringLiteral("light"), QStringLiteral("co2")};
@@ -411,11 +438,16 @@ void NodeSim::onSendTelemetry()
         ++m_telSeq;
     }
 
+    const double tempVal = qRound(m_temp * 10.0) / 10.0;
+    const double humiVal = qRound(m_humi * 10.0) / 10.0;
+    const int lightVal = qRound(m_light);
+    const int co2Val = qRound(m_co2);
+
     QJsonObject payload;
-    payload.insert(QStringLiteral("temp"), qRound(m_temp * 10.0) / 10.0);
-    payload.insert(QStringLiteral("humi"), qRound(m_humi * 10.0) / 10.0);
-    payload.insert(QStringLiteral("light"), qRound(m_light));
-    payload.insert(QStringLiteral("co2"), qRound(m_co2));
+    payload.insert(QStringLiteral("temp"), tempVal);
+    payload.insert(QStringLiteral("humi"), humiVal);
+    payload.insert(QStringLiteral("light"), lightVal);
+    payload.insert(QStringLiteral("co2"), co2Val);
 
     const QByteArray frame = Protocol::makeTelemetry(m_profile.deviceId, m_telSeq,
                                                      QDateTime::currentSecsSinceEpoch(), payload);
@@ -437,6 +469,90 @@ void NodeSim::onSendTelemetry()
     }
 
     ++m_telemetrySent;
+    emit updated();
+
+    // 设备侧阈值事件（步骤8）：先发遥测再发 event，监控端因此先跑本地规则；同回差下设备 active 与规则告警重合，由监控端去重
+    evalThresholdEvent(QStringLiteral("temp"), tempVal, m_tempHigh, 0.5, 3.0, m_evtTempActive);
+    evalThresholdEvent(QStringLiteral("humi"), humiVal, m_humiHigh, 2.0, 8.0, m_evtHumiActive);
+    evalThresholdEvent(QStringLiteral("co2"), double(co2Val), m_co2High, 50.0, 300.0, m_evtCo2Active);
+}
+
+void NodeSim::sendEventFrame(const QString &event, const QString &state, const QString &level,
+                             const QString &metric, bool hasValue, double value,
+                             bool hasThreshold, double threshold, const QString &msg)
+{
+    if (!m_socket || m_socket->state() != QAbstractSocket::ConnectedState)
+        return;
+    QJsonObject fields;
+    fields.insert(QStringLiteral("event"), event);
+    fields.insert(QStringLiteral("state"), state);
+    fields.insert(QStringLiteral("level"), level);
+    if (!metric.isEmpty())
+        fields.insert(QStringLiteral("metric"), metric);
+    if (hasValue)
+        fields.insert(QStringLiteral("value"), value);
+    if (hasThreshold)
+        fields.insert(QStringLiteral("threshold"), threshold);
+    if (!msg.isEmpty())
+        fields.insert(QStringLiteral("msg"), msg);
+    sendLine(Protocol::makeEvent(m_profile.deviceId, ++m_eventSeq,
+                                 QDateTime::currentSecsSinceEpoch(), fields));
+}
+
+void NodeSim::evalThresholdEvent(const QString &metric, double value, double high, double hyst,
+                                 double critMargin, bool &activeFlag)
+{
+    if (!activeFlag && value > high) {
+        activeFlag = true;
+        const QString unit = metricUnitText(metric);
+        const QString level = value >= high + critMargin ? QStringLiteral("critical")
+                                                         : QStringLiteral("warning");
+        const QString msg = QStringLiteral("%1 %2 %3 超过上限 %4 %5（设备上报）")
+                                .arg(metricName(metric), fmtNum(value), unit, fmtNum(high), unit);
+        sendEventFrame(QStringLiteral("threshold"), QStringLiteral("active"), level, metric,
+                       true, value, true, high, msg);
+        setLastEvent(QStringLiteral("event threshold active：%1 %2 %3")
+                         .arg(metricName(metric), fmtNum(value), unit));
+        emit log(QStringLiteral("%1 → event threshold active %2 %3（上限 %4 %3）")
+                     .arg(m_profile.deviceId, fmtNum(value), unit, fmtNum(high)));
+    } else if (activeFlag && value <= high - hyst) {
+        activeFlag = false;
+        const QString unit = metricUnitText(metric);
+        const QString msg = QStringLiteral("%1 %2 %3 回落至恢复阈值 %4 %5 以下（设备上报）")
+                                .arg(metricName(metric), fmtNum(value), unit,
+                                     fmtNum(high - hyst), unit);
+        sendEventFrame(QStringLiteral("threshold"), QStringLiteral("cleared"),
+                       QStringLiteral("warning"), metric, true, value, true, high, msg);
+        setLastEvent(QStringLiteral("event threshold cleared：%1 %2 %3")
+                         .arg(metricName(metric), fmtNum(value), unit));
+        emit log(QStringLiteral("%1 → event threshold cleared %2 %3（恢复阈值 %4 %3）")
+                     .arg(m_profile.deviceId, fmtNum(value), unit, fmtNum(high - hyst)));
+    }
+}
+
+void NodeSim::setSensorFault(bool on)
+{
+    if (m_sensorFault == on)
+        return;
+    if (m_linkState != LinkState::Connected) {
+        emit log(QStringLiteral("%1 当前未连接，传感器故障事件未发送").arg(m_profile.deviceId));
+        return;
+    }
+    m_sensorFault = on;
+    if (on) {
+        sendEventFrame(QStringLiteral("sensor_fault"), QStringLiteral("active"),
+                       QStringLiteral("critical"), QString(), false, 0.0, false, 0.0,
+                       QStringLiteral("温度传感器读数异常（故障注入）"));
+        setLastEvent(QStringLiteral("event sensor_fault active：传感器故障（注入）"));
+        emit log(QStringLiteral("%1 → event sensor_fault active（critical）")
+                     .arg(m_profile.deviceId));
+    } else {
+        sendEventFrame(QStringLiteral("sensor_fault"), QStringLiteral("cleared"),
+                       QStringLiteral("warning"), QString(), false, 0.0, false, 0.0,
+                       QStringLiteral("温度传感器读数恢复正常（故障注入解除）"));
+        setLastEvent(QStringLiteral("event sensor_fault cleared：传感器恢复"));
+        emit log(QStringLiteral("%1 → event sensor_fault cleared").arg(m_profile.deviceId));
+    }
     emit updated();
 }
 

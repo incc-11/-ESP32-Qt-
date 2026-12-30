@@ -183,8 +183,8 @@ void SimWindow::buildUi()
 
     // ---- 故障注入 ----
     QGroupBox *faultBox = new QGroupBox(QStringLiteral("故障注入（作用于表格中选中的节点）"), central);
-    QHBoxLayout *faultRow = new QHBoxLayout(faultBox);
-    faultRow->setContentsMargins(10, 8, 10, 8);
+    QHBoxLayout *faultRow = new QHBoxLayout;
+    faultRow->setContentsMargins(0, 0, 0, 0);
     faultRow->setSpacing(8);
 
     m_btnBadJson = new QPushButton(QStringLiteral("非法 JSON"), faultBox);
@@ -197,6 +197,10 @@ void SimWindow::buildUi()
     m_btnPauseHb->setCheckable(true);
     m_btnIgnoreAck = new QPushButton(QStringLiteral("忽略下次 cmd"), faultBox);
     m_btnIgnoreAck->setToolTip(QStringLiteral("收到下一条 cmd 时不执行也不回 ack，用于验证监控端 3 s 超时与重试"));
+    m_btnSensorFault = new QPushButton(QStringLiteral("传感器故障"), faultBox);
+    m_btnSensorFault->setCheckable(true);
+    m_btnSensorFault->setToolTip(
+        QStringLiteral("立即上报 event sensor_fault active（严重）/ cleared，用于验证设备事件通道告警"));
 
     faultRow->addWidget(m_btnBadJson);
     faultRow->addWidget(m_btnHalfPacket);
@@ -206,10 +210,18 @@ void SimWindow::buildUi()
     faultRow->addWidget(m_btnPauseTel);
     faultRow->addWidget(m_btnPauseHb);
     faultRow->addWidget(m_btnIgnoreAck);
+    faultRow->addWidget(m_btnSensorFault);
     faultRow->addStretch(1);
-    QLabel *tip = new QLabel(QStringLiteral("注入只影响下一次上报；忽略 cmd 会让监控端 3 s 后判超时"), faultBox);
+
+    QLabel *tip = new QLabel(
+        QStringLiteral("除“传感器故障”立即上报 event 外，其余注入只作用于下一次上报；忽略 cmd 会让监控端 3 s 后判超时"),
+        faultBox);
     tip->setStyleSheet(QStringLiteral("color: #6b7280;"));
-    faultRow->addWidget(tip);
+    QVBoxLayout *faultLayout = new QVBoxLayout(faultBox);
+    faultLayout->setContentsMargins(10, 8, 10, 6);
+    faultLayout->setSpacing(4);
+    faultLayout->addLayout(faultRow);
+    faultLayout->addWidget(tip);
     root->addWidget(faultBox);
 
     // ---- 日志 ----
@@ -236,6 +248,7 @@ void SimWindow::buildUi()
     connect(m_btnPauseTel, &QPushButton::toggled, this, &SimWindow::onTogglePauseTelemetry);
     connect(m_btnPauseHb, &QPushButton::toggled, this, &SimWindow::onTogglePauseHeartbeat);
     connect(m_btnIgnoreAck, &QPushButton::clicked, this, &SimWindow::onInjectIgnoreAck);
+    connect(m_btnSensorFault, &QPushButton::toggled, this, &SimWindow::onToggleSensorFault);
 
     updateButtons();
 }
@@ -384,12 +397,16 @@ void SimWindow::onSelectionChanged()
     if (node) {
         QSignalBlocker b1(m_btnPauseTel);
         QSignalBlocker b2(m_btnPauseHb);
+        QSignalBlocker b3(m_btnSensorFault);
         m_btnPauseTel->setChecked(node->telemetryPaused());
         m_btnPauseHb->setChecked(node->heartbeatPaused());
+        m_btnSensorFault->setChecked(node->sensorFault());
         m_btnPauseTel->setText(node->telemetryPaused() ? QStringLiteral("恢复遥测")
                                                        : QStringLiteral("暂停遥测"));
         m_btnPauseHb->setText(node->heartbeatPaused() ? QStringLiteral("恢复心跳")
                                                       : QStringLiteral("暂停心跳"));
+        m_btnSensorFault->setText(node->sensorFault() ? QStringLiteral("恢复传感器")
+                                                      : QStringLiteral("传感器故障"));
     }
     updateButtons();
 }
@@ -420,6 +437,7 @@ void SimWindow::updateButtons()
     m_btnPauseTel->setEnabled(hasNode);
     m_btnPauseHb->setEnabled(hasNode);
     m_btnIgnoreAck->setEnabled(hasNode);
+    m_btnSensorFault->setEnabled(hasNode);
 }
 
 void SimWindow::onInjectBadJson()
@@ -450,6 +468,19 @@ void SimWindow::onInjectIgnoreAck()
 {
     if (NodeSim *n = selectedNode())
         n->injectIgnoreAck();
+}
+
+void SimWindow::onToggleSensorFault(bool on)
+{
+    NodeSim *n = selectedNode();
+    if (!n)
+        return;
+    n->setSensorFault(on);
+    // 未连接时 NodeSim 会拒绝并保持原状态：把按钮勾选与文字拉回实际状态
+    QSignalBlocker blocker(m_btnSensorFault);
+    m_btnSensorFault->setChecked(n->sensorFault());
+    m_btnSensorFault->setText(n->sensorFault() ? QStringLiteral("恢复传感器")
+                                               : QStringLiteral("传感器故障"));
 }
 
 void SimWindow::onTogglePauseTelemetry(bool on)

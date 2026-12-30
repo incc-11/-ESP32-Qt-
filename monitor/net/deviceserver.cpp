@@ -14,6 +14,7 @@ DeviceServer::DeviceServer(QObject *parent)
 {
     qRegisterMetaType<DeviceState>("DeviceState");
     qRegisterMetaType<TelemetryRecord>("TelemetryRecord");
+    qRegisterMetaType<DeviceEvent>("DeviceEvent");
 }
 
 DeviceServer::~DeviceServer() = default;
@@ -186,10 +187,42 @@ void DeviceServer::onFrame(DeviceSession *session, const QByteArray &line)
         m_registry->onTelemetry(f.deviceId, rec);
         break;
     }
-    case Protocol::MsgType::Event:
-        if (requireBound())
-            emit note(QStringLiteral("收到 %1 的 event 报文（告警事件将在步骤8 处理）").arg(f.deviceId));
+    case Protocol::MsgType::Event: {
+        if (!requireBound())
+            break;
+        const QJsonObject &o = f.root;
+        DeviceEvent ev;
+        ev.deviceId = f.deviceId;
+        ev.event = o.value(QStringLiteral("event")).toString().trimmed();
+        ev.state = o.value(QStringLiteral("state")).toString().trimmed().toLower();
+        ev.level = o.value(QStringLiteral("level")).toString().trimmed().toLower();
+        ev.metric = o.value(QStringLiteral("metric")).toString().trimmed().toLower();
+        if (ev.event.isEmpty()) {
+            emit badFrame(peer, QStringLiteral("event 报文缺少 event 字段"));
+            break;
+        }
+        if (ev.state != QLatin1String("active") && ev.state != QLatin1String("cleared")) {
+            emit badFrame(peer, QStringLiteral("event 的 state 只能是 active/cleared（实际 '%1'）")
+                                    .arg(ev.state));
+            break;
+        }
+        if (ev.level != QLatin1String("critical"))
+            ev.level = QStringLiteral("warning"); // 缺省/未知级别按 warning
+        const QJsonValue vv = o.value(QStringLiteral("value"));
+        if (vv.isDouble()) {
+            ev.value = vv.toDouble();
+            ev.hasValue = true;
+        }
+        const QJsonValue tv = o.value(QStringLiteral("threshold"));
+        if (tv.isDouble()) {
+            ev.threshold = tv.toDouble();
+            ev.hasThreshold = true;
+        }
+        ev.message = o.value(QStringLiteral("msg")).toString();
+        ev.tsSec = static_cast<qint64>(o.value(QStringLiteral("ts")).toDouble(0));
+        emit eventReceived(ev);
         break;
+    }
     case Protocol::MsgType::Ack: {
         if (!requireBound())
             break;
