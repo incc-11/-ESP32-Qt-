@@ -127,6 +127,34 @@ struct AlarmRecord {
     QString message;             // 触发原因 / 恢复说明 / 事件原文
 };
 
+// 通信日志方向与级别（步骤9）
+enum class LogDirection {
+    Rx = 0,   // 设备 -> 监控端（收到的帧）
+    Tx = 1,   // 监控端 -> 设备（下发的 cmd 帧）
+    Sys = 2   // 监控端系统条目：连接/告警/命令生命周期/数据库/导出 …
+};
+
+enum class LogLevel {
+    Info = 0,  // 一般信息
+    Ok = 1,    // 成功（在线、ack ok、告警恢复、导出成功）
+    Warn = 2,  // 警告（离线、序号异常、告警触发但为 warning）
+    Error = 3  // 错误（非法帧、命令失败/超时、严重告警）
+};
+
+// 一条结构化通信日志（步骤9）：文本日志面板与「通信日志」页共用同一事件源
+struct LogEntry {
+    qint64 ms = 0;                         // 发生时刻（本机时钟毫秒）
+    LogDirection direction = LogDirection::Sys;
+    LogLevel level = LogLevel::Info;
+    QString deviceId;                      // 所属设备（系统条目可能为空）
+    QString type;                          // HELLO/TELEMETRY/HEARTBEAT/EVENT/ACK/CMD/BAD/ALARM/…（大写标签）
+    QString summary;                       // 单行摘要（表格显示）
+    QString text;                          // 仅系统条目：写入文本日志的整行文本（含 [tag] 前缀）
+    QString raw;                           // 仅报文条目：原始 JSON 行（不含 '\n'）
+    QString peer;                          // 仅报文条目：对端 ip:port
+    int bytes = 0;                         // 报文字节数（含结尾 '\n'）；非报文条目为 0
+};
+
 Q_DECLARE_METATYPE(DeviceState)
 Q_DECLARE_METATYPE(TelemetryRecord)
 Q_DECLARE_METATYPE(TelemetryRow)
@@ -136,5 +164,8 @@ Q_DECLARE_METATYPE(DeviceEvent)
 Q_DECLARE_METATYPE(AlarmSeverity)
 Q_DECLARE_METATYPE(AlarmState)
 Q_DECLARE_METATYPE(AlarmRecord)
+Q_DECLARE_METATYPE(LogDirection)
+Q_DECLARE_METATYPE(LogLevel)
+Q_DECLARE_METATYPE(LogEntry)
 
 #endif // TYPES_H
