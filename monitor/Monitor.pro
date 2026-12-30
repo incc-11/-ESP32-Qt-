@@ -17,6 +17,7 @@ HEADERS += \
     core/alarmmanager.h \
     core/commandmanager.h \
     core/deviceregistry.h \
+    core/qualitystats.h \
     core/storage.h \
     core/telemetrystore.h \
     db/storageworker.h \
@@ -26,7 +27,10 @@ HEADERS += \
     model/commandlogmodel.h \
     model/devicetablemodel.h \
     model/historytablemodel.h \
+    model/logtablemodel.h \
+    model/qualitytablemodel.h \
     ui/alarmcenterpage.h \
+    ui/commlogpage.h \
     ui/devicecontrolpage.h \
     ui/historypage.h \
     ui/telemetrypanel.h
@@ -37,6 +41,7 @@ SOURCES += \
     core/alarmmanager.cpp \
     core/commandmanager.cpp \
     core/deviceregistry.cpp \
+    core/qualitystats.cpp \
     core/storage.cpp \
     core/telemetrystore.cpp \
     db/storageworker.cpp \
@@ -46,7 +51,10 @@ SOURCES += \
     model/commandlogmodel.cpp \
     model/devicetablemodel.cpp \
     model/historytablemodel.cpp \
+    model/logtablemodel.cpp \
+    model/qualitytablemodel.cpp \
     ui/alarmcenterpage.cpp \
+    ui/commlogpage.cpp \
     ui/devicecontrolpage.cpp \
     ui/historypage.cpp \
     ui/telemetrypanel.cpp

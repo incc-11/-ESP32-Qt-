@@ -1,21 +1,26 @@
 #include "mainwindow.h"
 #include "core/alarmmanager.h"
 #include "core/commandmanager.h"
+#include "core/qualitystats.h"
 #include "core/storage.h"
 #include "core/telemetrystore.h"
 #include "model/devicetablemodel.h"
 #include "net/deviceserver.h"
+#include "protocol.h"
 #include "ui/alarmcenterpage.h"
+#include "ui/commlogpage.h"
 #include "ui/devicecontrolpage.h"
 #include "ui/historypage.h"
 #include "ui/telemetrypanel.h"
 
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelectionModel>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -62,6 +67,20 @@ static QString formatPayload(const QJsonObject &o)
     return parts.join(QLatin1Char(' '));
 }
 
+// 构造一条系统类日志（连接/告警/命令/数据库/导出 …）：文本行与表格摘要相同
+static LogEntry sysEntry(LogLevel level, const QString &deviceId, const QString &type,
+                         const QString &text)
+{
+    LogEntry e;
+    e.direction = LogDirection::Sys;
+    e.level = level;
+    e.deviceId = deviceId;
+    e.type = type;
+    e.summary = text;
+    e.text = text;
+    return e;
+}
+
 MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
     : QMainWindow(parent)
     , m_dbPath(dbPath)
@@ -76,6 +95,8 @@ MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
     m_commands = new CommandManager(this);
     // 告警管理器（步骤8）：本地规则 + 设备事件；告警中心页、日志、SQLite 落库都接它
     m_alarmManager = new AlarmManager(this);
+    // 通信质量统计（步骤9）：帧/字节/序号连续性/掉线/命令时延；通信日志页每秒读取
+    m_quality = new QualityStats(this);
 
     buildUi();
 
@@ -140,12 +161,14 @@ MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
     connect(m_alarmManager, &AlarmManager::alarmRecovered, this, &MainWindow::onAlarmRecovered);
     connect(m_alarmManager, &AlarmManager::countsChanged, this, &MainWindow::onAlarmCountsChanged);
     connect(m_alarmManager, &AlarmManager::note, this, [this](const QString &text) {
-        logLine(QStringLiteral("[alarm] %1").arg(text));
+        logEntry(sysEntry(LogLevel::Info, QString(), QStringLiteral("ALARM"),
+                          QStringLiteral("[alarm] %1").arg(text)));
     });
     connect(m_alarmManager, &AlarmManager::historyLoaded, this,
             [this](int total, int closedStale) {
-                logLine(QStringLiteral("[alarm] 历史告警：共 %1 条；其中 %2 条上次未恢复的活动告警已随监控端重启自动关闭")
-                            .arg(total).arg(closedStale));
+                logEntry(sysEntry(LogLevel::Info, QString(), QStringLiteral("ALARM"),
+                                  QStringLiteral("[alarm] 历史告警：共 %1 条；其中 %2 条上次未恢复的活动告警已随监控端重启自动关闭")
+                                      .arg(total).arg(closedStale)));
             });
     connect(m_alarmManager, &AlarmManager::alarmPersist, this, [this](const AlarmRecord &rec) {
         m_storage->saveAlarm(rec);
@@ -280,7 +303,10 @@ void MainWindow::buildUi()
     // ---- 设备控制页（步骤7：采样周期/阈值下发 + 命令记录）----
     m_control = new DeviceControlPage(m_commands, this);
     connect(m_control, &DeviceControlPage::notice, this,
-            [this](const QString &text) { logLine(QStringLiteral("[cmd] %1").arg(text)); });
+            [this](const QString &text) {
+                logEntry(sysEntry(LogLevel::Info, QString(), QStringLiteral("CMD"),
+                                  QStringLiteral("[cmd] %1").arg(text)));
+            });
 
     // ---- 告警中心页（步骤8：本地规则 + 设备事件双通道）----
     m_alarmPage = new AlarmCenterPage(m_alarmManager, this);
@@ -289,7 +315,15 @@ void MainWindow::buildUi()
     m_history = new HistoryPage(m_storage, this);
     connect(m_history, &HistoryPage::exportFinished, this, &MainWindow::onExportFinished);
 
-    // ---- 顶部标签：实时监控 / 告警中心 / 设备控制 / 历史数据 ----
+    // ---- 通信日志页（步骤9：结构化报文日志 + 通信质量统计）----
+    m_commLog = new CommLogPage(m_quality, this);
+    connect(m_commLog, &CommLogPage::notice, this, [this](const QString &text) {
+        const LogLevel level = text.contains(QStringLiteral("失败")) ? LogLevel::Error : LogLevel::Ok;
+        logEntry(sysEntry(level, QString(), QStringLiteral("EXPORT"),
+                          QStringLiteral("[export] %1").arg(text)));
+    });
+
+    // ---- 顶部标签：实时监控 / 告警中心 / 设备控制 / 历史数据 / 通信日志 ----
     m_tabs = new QTabWidget(this);
     m_tabs->setObjectName(QStringLiteral("mainTabs"));
     m_tabs->setDocumentMode(true);
@@ -297,6 +331,7 @@ void MainWindow::buildUi()
     m_alarmTab = m_tabs->addTab(m_alarmPage, QStringLiteral("告警中心"));
     m_tabs->addTab(m_control, QStringLiteral("设备控制"));
     m_tabs->addTab(m_history, QStringLiteral("历史数据"));
+    m_tabs->addTab(m_commLog, QStringLiteral("通信日志"));
     setCentralWidget(m_tabs);
     // 切到历史页时按"现在"重算相对时间窗并刷新（实时页不需要处理）
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
@@ -356,20 +391,43 @@ void MainWindow::logLine(const QString &text)
                                .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), text));
 }
 
+void MainWindow::logEntry(const LogEntry &entry)
+{
+    LogEntry e = entry;
+    if (e.ms <= 0)
+        e.ms = QDateTime::currentMSecsSinceEpoch();
+
+    // 文本日志行与步骤2~8 保持完全一致：报文条目按 "[rx]/[tx] peer | 原始行" 还原
+    QString line;
+    if (e.direction == LogDirection::Rx)
+        line = QStringLiteral("[rx] %1 | %2").arg(e.peer, e.raw);
+    else if (e.direction == LogDirection::Tx)
+        line = QStringLiteral("[tx] %1 | %2").arg(e.peer, e.raw);
+    else
+        line = e.text.isEmpty() ? e.summary : e.text;
+
+    logLine(line);
+    if (m_commLog)
+        m_commLog->appendEntry(e);
+}
+
 void MainWindow::onListening(quint16 port)
 {
-    logLine(QStringLiteral("[listen] 已监听 0.0.0.0:%1（NetThread），等待设备连接…").arg(port));
+    logEntry(sysEntry(LogLevel::Info, QString(), QStringLiteral("LISTEN"),
+                      QStringLiteral("[listen] 已监听 0.0.0.0:%1（NetThread），等待设备连接…").arg(port)));
 }
 
 void MainWindow::onListenFailed(const QString &error)
 {
-    logLine(QStringLiteral("[listen] 监听失败：%1").arg(error));
+    logEntry(sysEntry(LogLevel::Error, QString(), QStringLiteral("LISTEN"),
+                      QStringLiteral("[listen] 监听失败：%1").arg(error)));
 }
 
 void MainWindow::onPeerConnected(const QString &peer)
 {
     ++m_peers;
-    logLine(QStringLiteral("→ 设备接入 %1（等待 hello 注册）").arg(peer));
+    logEntry(sysEntry(LogLevel::Info, QString(), QStringLiteral("SYS"),
+                      QStringLiteral("→ 设备接入 %1（等待 hello 注册）").arg(peer)));
     refreshStatus();
 }
 
@@ -377,21 +435,120 @@ void MainWindow::onPeerDisconnected(const QString &peer)
 {
     if (m_peers > 0)
         --m_peers;
-    logLine(QStringLiteral("← 设备断开 %1").arg(peer));
+    m_peerDevice.remove(peer);
+    logEntry(sysEntry(LogLevel::Info, QString(), QStringLiteral("SYS"),
+                      QStringLiteral("← 设备断开 %1").arg(peer)));
     refreshStatus();
 }
 
 void MainWindow::onRawLine(const QString &peer, const QByteArray &line)
 {
     ++m_frames;
-    logLine(QStringLiteral("[rx] %1 | %2").arg(peer, QString::fromUtf8(line)));
+    const int bytes = line.size() + 1; // 帧字节数含结尾 '\n'
+    const Protocol::ParseResult r = Protocol::parseLine(line);
+
+    LogEntry e;
+    e.direction = LogDirection::Rx;
+    e.level = LogLevel::Info;
+    e.peer = peer;
+    e.raw = QString::fromUtf8(line);
+    e.bytes = bytes;
+
+    if (r.ok) {
+        const Protocol::Frame &f = r.frame;
+        const QJsonObject &o = f.root;
+        e.deviceId = f.deviceId;
+        switch (f.type) {
+        case Protocol::MsgType::Hello: {
+            e.type = QStringLiteral("HELLO");
+            const QJsonArray arr = o.value(QStringLiteral("sensors")).toArray();
+            QStringList sensors;
+            for (const QJsonValue &v : arr)
+                sensors << v.toString();
+            e.summary = QStringLiteral("fw=%1 sensors=[%2]")
+                            .arg(o.value(QStringLiteral("fw")).toString(),
+                                 sensors.join(QLatin1Char(',')));
+            m_quality->recordHello(f.deviceId, bytes);
+            break;
+        }
+        case Protocol::MsgType::Telemetry: {
+            e.type = QStringLiteral("TELEMETRY");
+            e.summary = QStringLiteral("seq=%1 %2")
+                            .arg(f.seq)
+                            .arg(formatPayload(o.value(QStringLiteral("payload")).toObject()));
+            m_quality->recordTelemetry(f.deviceId, f.seq, bytes);
+            break;
+        }
+        case Protocol::MsgType::Heartbeat: {
+            e.type = QStringLiteral("HEARTBEAT");
+            e.summary = QStringLiteral("seq=%1").arg(f.seq);
+            m_quality->recordHeartbeat(f.deviceId, bytes);
+            break;
+        }
+        case Protocol::MsgType::Event: {
+            e.type = QStringLiteral("EVENT");
+            const QString ev = o.value(QStringLiteral("event")).toString();
+            const QString st = o.value(QStringLiteral("state")).toString();
+            const QString lv = o.value(QStringLiteral("level")).toString(QStringLiteral("warning"));
+            QString s = QStringLiteral("%1 %2 %3").arg(ev, st, lv);
+            const QString msg = o.value(QStringLiteral("msg")).toString();
+            if (!msg.isEmpty())
+                s += QStringLiteral(" · %1").arg(msg);
+            e.summary = s;
+            if (st.compare(QLatin1String("active"), Qt::CaseInsensitive) == 0)
+                e.level = lv.compare(QLatin1String("critical"), Qt::CaseInsensitive) == 0
+                              ? LogLevel::Error
+                              : LogLevel::Warn;
+            m_quality->recordEvent(f.deviceId, bytes);
+            break;
+        }
+        case Protocol::MsgType::Ack: {
+            e.type = QStringLiteral("ACK");
+            const QString status = o.value(QStringLiteral("status")).toString();
+            const int code = static_cast<int>(o.value(QStringLiteral("code")).toDouble(0));
+            QString s = QStringLiteral("cmd_id=%1 %2 code=%3")
+                            .arg(o.value(QStringLiteral("cmd_id")).toString(), status)
+                            .arg(code);
+            const QString msg = o.value(QStringLiteral("msg")).toString();
+            if (!msg.isEmpty())
+                s += QStringLiteral(" · %1").arg(msg);
+            e.summary = s;
+            e.level = status == QLatin1String("ok") ? LogLevel::Ok : LogLevel::Warn;
+            m_quality->recordAck(f.deviceId, bytes);
+            break;
+        }
+        case Protocol::MsgType::Cmd: {
+            // 设备侧不应上送 cmd：帧本身能解析，但随后 DeviceServer 会报 badFrame（见 [bad] 条目）
+            e.type = QStringLiteral("CMD");
+            e.level = LogLevel::Warn;
+            e.summary = QStringLiteral("cmd_id=%1 name=%2")
+                            .arg(o.value(QStringLiteral("cmd_id")).toString(),
+                                 o.value(QStringLiteral("name")).toString());
+            break;
+        }
+        default:
+            e.type = QStringLiteral("RAW");
+            e.summary = e.raw.left(160);
+            break;
+        }
+    } else {
+        // 解析失败的帧不在这里计“异常”：随后的 badFrame 信号统一计入 m_badFrames 与 m_quality
+        e.type = QStringLiteral("RAW");
+        e.level = LogLevel::Warn;
+        e.summary = QStringLiteral("未通过协议解析：%1").arg(r.error);
+    }
+
+    logEntry(e);
     refreshStatus();
 }
 
 void MainWindow::onBadFrame(const QString &peer, const QString &reason)
 {
     ++m_badFrames;
-    logLine(QStringLiteral("[bad] %1 | %2").arg(peer, reason));
+    const QString dev = m_peerDevice.value(peer); // hello 之后才知道对端属于哪台设备
+    m_quality->recordBadFrame(dev);
+    logEntry(sysEntry(LogLevel::Error, dev, QStringLiteral("BAD"),
+                      QStringLiteral("[bad] %1 | %2").arg(peer, reason)));
     refreshStatus();
 }
 
@@ -403,6 +560,8 @@ void MainWindow::onDeviceOnline(const DeviceState &state)
     m_control->upsertDevice(state);
     m_commands->setDeviceOnline(state.deviceId, true);
     m_alarmManager->setDeviceOnline(state.deviceId, true);
+    m_peerDevice.insert(state.peer, state.deviceId);
+    m_quality->setOnline(state.deviceId, true);
 
     // 第一台设备上线后自动选中，监控面板随之显示这台设备
     if (firstRow && m_table->selectionModel() && !m_table->selectionModel()->hasSelection()) {
@@ -410,16 +569,19 @@ void MainWindow::onDeviceOnline(const DeviceState &state)
             m_table->selectRow(0);
     }
 
-    logLine(QStringLiteral("[online] %1  peer=%2  fw=%3  sensors=[%4]")
-                .arg(state.deviceId, state.peer, state.fw,
-                     state.sensors.join(QLatin1Char(','))));
+    logEntry(sysEntry(LogLevel::Ok, state.deviceId, QStringLiteral("ONLINE"),
+                      QStringLiteral("[online] %1  peer=%2  fw=%3  sensors=[%4]")
+                          .arg(state.deviceId, state.peer, state.fw,
+                               state.sensors.join(QLatin1Char(',')))));
 }
 
 void MainWindow::onDeviceOffline(const QString &deviceId, const QString &reason)
 {
     m_model->setOffline(deviceId, reason);
     m_panel->setDeviceOnline(deviceId, false, reason);
-    logLine(QStringLiteral("[offline] %1  原因：%2").arg(deviceId, reason));
+    m_quality->setOnline(deviceId, false, reason);
+    logEntry(sysEntry(LogLevel::Warn, deviceId, QStringLiteral("OFFLINE"),
+                      QStringLiteral("[offline] %1  原因：%2").arg(deviceId, reason)));
     // 同步到控制页与命令管理器（在线状态变化 + 等待中的命令立即判失败）
     m_control->setDeviceOffline(deviceId, reason);
     m_commands->setDeviceOnline(deviceId, false);
@@ -438,6 +600,7 @@ void MainWindow::onTelemetry(const TelemetryRecord &rec)
     // 先进内存历史缓冲（供曲线/卡片 200 ms 轮询），再交给存储层合批入库，最后写日志
     m_store->addRecord(rec);
     m_storage->appendRecord(rec);
+    // [data] 只写入实时监控页下方的文本日志；通信日志页已在 onRawLine 以 TELEMETRY 帧记录（含原始 payload），不再重复建条
     logLine(QStringLiteral("[data] %1  seq=%2  %3")
                 .arg(rec.deviceId).arg(rec.seq).arg(formatPayload(rec.payload)));
     // 本地规则评估（阈值 + 迟滞）：触发/恢复会再写 [alarm] 日志
@@ -446,12 +609,14 @@ void MainWindow::onTelemetry(const TelemetryRecord &rec)
 
 void MainWindow::onSeqAnomaly(const QString &deviceId, const QString &kind, const QString &detail)
 {
-    logLine(QStringLiteral("[warn] 序号%1 %2：%3").arg(kind, deviceId, detail));
+    logEntry(sysEntry(LogLevel::Warn, deviceId, QStringLiteral("SEQ"),
+                      QStringLiteral("[warn] 序号%1 %2：%3").arg(kind, deviceId, detail)));
 }
 
 void MainWindow::onUnknownDevice(const QString &deviceId)
 {
-    logLine(QStringLiteral("[drop] 收到未注册设备 %1 的报文").arg(deviceId));
+    logEntry(sysEntry(LogLevel::Warn, deviceId, QStringLiteral("DROP"),
+                      QStringLiteral("[drop] 收到未注册设备 %1 的报文").arg(deviceId)));
 }
 
 void MainWindow::onCountsChanged(int online, int total)
@@ -464,7 +629,8 @@ void MainWindow::onCountsChanged(int online, int total)
 
 void MainWindow::onNote(const QString &text)
 {
-    logLine(QStringLiteral("[note] %1").arg(text));
+    logEntry(sysEntry(LogLevel::Info, QString(), QStringLiteral("NOTE"),
+                      QStringLiteral("[note] %1").arg(text)));
 }
 
 void MainWindow::onCurrentDeviceChanged(const QModelIndex &current, const QModelIndex &previous)
@@ -492,8 +658,9 @@ void MainWindow::onStorageOpened(bool ok, const QString &dbPath, const QString &
         m_dbLabel->setStyleSheet(QStringLiteral(
             "color: #166534; background: #dcfce7; border: 1px solid #86efac;"
             " border-radius: 4px; padding: 2px 8px;"));
-        logLine(QStringLiteral("[db] 数据库就绪：%1（已有 %2 条，%3 台设备）")
-                    .arg(QDir::toNativeSeparators(dbPath)).arg(totalRows).arg(devices.size()));
+        logEntry(sysEntry(LogLevel::Ok, QString(), QStringLiteral("DB"),
+                          QStringLiteral("[db] 数据库就绪：%1（已有 %2 条，%3 台设备）")
+                              .arg(QDir::toNativeSeparators(dbPath)).arg(totalRows).arg(devices.size())));
 
         m_history->setDbInfo(dbPath, totalRows);
         m_history->setDevices(devices);
@@ -506,7 +673,8 @@ void MainWindow::onStorageOpened(bool ok, const QString &dbPath, const QString &
         m_dbLabel->setStyleSheet(QStringLiteral(
             "color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5;"
             " border-radius: 4px; padding: 2px 8px;"));
-        logLine(QStringLiteral("[db] 打开失败：%1").arg(error));
+        logEntry(sysEntry(LogLevel::Error, QString(), QStringLiteral("DB"),
+                          QStringLiteral("[db] 打开失败：%1").arg(error)));
         m_history->setDbInfo(dbPath, 0);
         m_history->setDbReady(false, error);
     }
@@ -521,22 +689,49 @@ void MainWindow::onStorageTotal(qint64 totalRows)
 
 void MainWindow::onStorageError(const QString &message)
 {
-    logLine(QStringLiteral("[db] %1").arg(message));
+    logEntry(sysEntry(LogLevel::Error, QString(), QStringLiteral("DB"),
+                      QStringLiteral("[db] %1").arg(message)));
 }
 
 void MainWindow::onExportFinished(bool ok, const QString &path, const QString &detail)
 {
     if (ok) {
-        logLine(QStringLiteral("[export] 已导出 CSV → %1").arg(QDir::toNativeSeparators(path)));
+        logEntry(sysEntry(LogLevel::Ok, QString(), QStringLiteral("EXPORT"),
+                          QStringLiteral("[export] 已导出 CSV → %1").arg(QDir::toNativeSeparators(path))));
     } else {
-        logLine(QStringLiteral("[export] 导出失败：%1（%2）")
-                    .arg(detail, QDir::toNativeSeparators(path)));
+        logEntry(sysEntry(LogLevel::Error, QString(), QStringLiteral("EXPORT"),
+                          QStringLiteral("[export] 导出失败：%1（%2）")
+                              .arg(detail, QDir::toNativeSeparators(path))));
     }
 }
 
 void MainWindow::onRawTxLine(const QString &peer, const QByteArray &line)
 {
-    logLine(QStringLiteral("[tx] %1 | %2").arg(peer, QString::fromUtf8(line)));
+    const int bytes = line.size() + 1;
+    const QString raw = QString::fromUtf8(line);
+    const Protocol::ParseResult r = Protocol::parseLine(line);
+
+    LogEntry e;
+    e.direction = LogDirection::Tx;
+    e.level = LogLevel::Info;
+    e.peer = peer;
+    e.raw = raw;
+    e.bytes = bytes;
+    e.type = QStringLiteral("CMD");
+    if (r.ok && r.frame.type == Protocol::MsgType::Cmd) {
+        const Protocol::Frame &f = r.frame;
+        const QString name = f.root.value(QStringLiteral("name")).toString();
+        const QJsonObject params = f.root.value(QStringLiteral("params")).toObject();
+        e.deviceId = f.deviceId;
+        e.summary = QStringLiteral("→ %1 %2(%3) cmd_id=%4")
+                        .arg(f.deviceId, name, CommandManager::formatParams(name, params),
+                             f.root.value(QStringLiteral("cmd_id")).toString());
+        m_quality->recordCommandTx(f.deviceId, bytes);
+    } else {
+        e.level = LogLevel::Warn;
+        e.summary = raw.left(160);
+    }
+    logEntry(e);
 }
 
 void MainWindow::onCommandQueued(const CommandRecord &rec)
@@ -546,7 +741,7 @@ void MainWindow::onCommandQueued(const CommandRecord &rec)
                             CommandManager::formatParams(rec.name, rec.params), rec.cmdId);
     if (rec.attempt > 1)
         text += QStringLiteral("（第 %1 次尝试）").arg(rec.attempt);
-    logLine(text);
+    logEntry(sysEntry(LogLevel::Info, rec.deviceId, QStringLiteral("CMD"), text));
 }
 
 void MainWindow::onCommandFinished(const CommandRecord &rec)
@@ -560,7 +755,8 @@ void MainWindow::onCommandFinished(const CommandRecord &rec)
                            .arg(elapsed);
         if (!rec.message.isEmpty())
             text += QStringLiteral(" · %1").arg(rec.message);
-        logLine(text);
+        logEntry(sysEntry(LogLevel::Ok, rec.deviceId, QStringLiteral("CMD"), text));
+        m_quality->recordRtt(rec.deviceId, static_cast<int>(elapsed)); // 命令往返时延
         break;
     }
     case CommandStatus::Error: {
@@ -570,16 +766,19 @@ void MainWindow::onCommandFinished(const CommandRecord &rec)
                            .arg(elapsed);
         if (!rec.message.isEmpty())
             text += QStringLiteral(" · %1").arg(rec.message);
-        logLine(text);
+        logEntry(sysEntry(LogLevel::Error, rec.deviceId, QStringLiteral("CMD"), text));
+        m_quality->recordRtt(rec.deviceId, static_cast<int>(elapsed)); // 收到 ack 即有时延（失败也算）
         break;
     }
     case CommandStatus::Timeout:
-        logLine(QStringLiteral("[cmd] 超时指令 cmd_id=%1 %2 %3(%4)：%5")
-                    .arg(rec.cmdId, rec.deviceId, rec.name, params, rec.message));
+        logEntry(sysEntry(LogLevel::Error, rec.deviceId, QStringLiteral("CMD"),
+                          QStringLiteral("[cmd] 超时指令 cmd_id=%1 %2 %3(%4)：%5")
+                              .arg(rec.cmdId, rec.deviceId, rec.name, params, rec.message)));
         break;
     case CommandStatus::Failed:
-        logLine(QStringLiteral("[cmd] 未送达 cmd_id=%1 %2 %3(%4)：%5")
-                    .arg(rec.cmdId, rec.deviceId, rec.name, params, rec.message));
+        logEntry(sysEntry(LogLevel::Error, rec.deviceId, QStringLiteral("CMD"),
+                          QStringLiteral("[cmd] 未送达 cmd_id=%1 %2 %3(%4)：%5")
+                              .arg(rec.cmdId, rec.deviceId, rec.name, params, rec.message)));
         break;
     case CommandStatus::Pending:
         break;
@@ -600,10 +799,11 @@ void MainWindow::onCommandFinished(const CommandRecord &rec)
 void MainWindow::onLateAck(const QString &cmdId, const QString &deviceId, bool ok, int code,
                            const QString &msg)
 {
-    logLine(QStringLiteral("[cmd] 忽略 ack（未匹配或已过期）：cmd_id=%1 来自 %2 status=%3 code=%4 msg=%5")
-                .arg(cmdId, deviceId, ok ? QStringLiteral("ok") : QStringLiteral("error"))
-                .arg(code)
-                .arg(msg));
+    logEntry(sysEntry(LogLevel::Warn, deviceId, QStringLiteral("CMD"),
+                      QStringLiteral("[cmd] 忽略 ack（未匹配或已过期）：cmd_id=%1 来自 %2 status=%3 code=%4 msg=%5")
+                          .arg(cmdId, deviceId, ok ? QStringLiteral("ok") : QStringLiteral("error"))
+                          .arg(code)
+                          .arg(msg)));
 }
 
 void MainWindow::onDeviceEvent(const DeviceEvent &ev)
@@ -619,7 +819,10 @@ void MainWindow::onDeviceEvent(const DeviceEvent &ev)
                     .arg(AlarmManager::formatValue(ev.metric, ev.threshold, true));
     if (!ev.message.isEmpty())
         text += QStringLiteral(" · %1").arg(ev.message);
-    logLine(text);
+    const bool active = ev.state.compare(QLatin1String("active"), Qt::CaseInsensitive) == 0;
+    const bool critical = ev.level.compare(QLatin1String("critical"), Qt::CaseInsensitive) == 0;
+    const LogLevel level = active ? (critical ? LogLevel::Error : LogLevel::Warn) : LogLevel::Ok;
+    logEntry(sysEntry(level, ev.deviceId, QStringLiteral("EVENT"), text));
     m_alarmManager->ingestDeviceEvent(ev);
 }
 
@@ -639,13 +842,15 @@ void MainWindow::onAlarmTriggered(const AlarmRecord &rec)
     }
     if (!rec.message.isEmpty())
         text += QStringLiteral(" · %1").arg(rec.message);
-    logLine(text);
+    logEntry(sysEntry(rec.severity == AlarmSeverity::Critical ? LogLevel::Error : LogLevel::Warn,
+                      rec.deviceId, QStringLiteral("ALARM"), text));
 }
 
 void MainWindow::onAlarmAcknowledged(const AlarmRecord &rec)
 {
-    logLine(QStringLiteral("[alarm] 确认 %1 %2 %3（操作员已确认；活动告警继续跟踪，数值回落/设备 cleared 才恢复）")
-                .arg(rec.alarmId, rec.deviceId, rec.title));
+    logEntry(sysEntry(LogLevel::Info, rec.deviceId, QStringLiteral("ALARM"),
+                      QStringLiteral("[alarm] 确认 %1 %2 %3（操作员已确认；活动告警继续跟踪，数值回落/设备 cleared 才恢复）")
+                          .arg(rec.alarmId, rec.deviceId, rec.title)));
 }
 
 void MainWindow::onAlarmRecovered(const AlarmRecord &rec)
@@ -658,7 +863,7 @@ void MainWindow::onAlarmRecovered(const AlarmRecord &rec)
                             AlarmManager::formatDuration(duration));
     if (!rec.message.isEmpty())
         text += QStringLiteral(" · %1").arg(rec.message);
-    logLine(text);
+    logEntry(sysEntry(LogLevel::Ok, rec.deviceId, QStringLiteral("ALARM"), text));
 }
 
 void MainWindow::onAlarmCountsChanged(int active, int unacked, int cleared)
