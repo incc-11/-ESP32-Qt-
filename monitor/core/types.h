@@ -78,10 +78,63 @@ struct CommandRecord {
     int          attempt = 1;     // 第几次尝试（“重试上次”递增）
 };
 
+// 设备主动上报的事件（event 报文，步骤8）
+struct DeviceEvent {
+    QString deviceId;
+    QString event;          // threshold（阈值越限）/ sensor_fault（传感器故障）/ 其它自定义事件名
+    QString state;          // active（发生）/ cleared（恢复）
+    QString level;          // warning / critical
+    QString metric;         // temp / humi / co2（threshold 事件必填，其它事件可空）
+    double  value = 0.0;
+    bool    hasValue = false;
+    double  threshold = 0.0;
+    bool    hasThreshold = false;
+    QString message;        // 报文的 msg
+    qint64  tsSec = 0;      // 设备侧时间戳（秒）
+};
+
+// 告警级别与生命周期（步骤8）
+enum class AlarmSeverity {
+    Warning = 0,   // 警告
+    Critical = 1   // 严重
+};
+
+enum class AlarmState {
+    Active = 0,        // 活动、未确认
+    Acknowledged = 1,  // 已确认，但尚未恢复（仍计入活动告警）
+    Cleared = 2        // 已恢复（历史）
+};
+
+// 一条告警：规则通道（source="rule"）与设备事件通道（source="device"）共用同一结构
+struct AlarmRecord {
+    QString alarmId;       // alm-0001（递增；重启后接续库内最大编号）
+    QString deviceId;
+    QString metric;        // temp / humi / co2 / device
+    QString title;         // 温度超限 / 湿度超限 / CO₂ 超限 / 传感器故障 ...
+    QString source;        // "rule" 本地规则 / "device" 设备上报
+    AlarmSeverity severity = AlarmSeverity::Warning;
+    AlarmState    state = AlarmState::Active;
+    double value = 0.0;          // 当前值（活动期间随遥测更新）
+    double peak = 0.0;           // 活动期间最大值
+    double threshold = 0.0;      // 触发阈值
+    bool   hasValue = false;     // false 时界面显示 “—”
+    bool   hasThreshold = false;
+    qint64 startedMs = 0;        // 首次触发（本机时钟）
+    qint64 updatedMs = 0;        // 最近一次更新
+    qint64 ackedMs = 0;          // 人工确认时刻（0 = 未确认）
+    qint64 endedMs = 0;          // 恢复时刻（0 = 仍活动）
+    int    samples = 0;          // 活动期间累计采样点数
+    QString message;             // 触发原因 / 恢复说明 / 事件原文
+};
+
 Q_DECLARE_METATYPE(DeviceState)
 Q_DECLARE_METATYPE(TelemetryRecord)
 Q_DECLARE_METATYPE(TelemetryRow)
 Q_DECLARE_METATYPE(CommandStatus)
 Q_DECLARE_METATYPE(CommandRecord)
+Q_DECLARE_METATYPE(DeviceEvent)
+Q_DECLARE_METATYPE(AlarmSeverity)
+Q_DECLARE_METATYPE(AlarmState)
+Q_DECLARE_METATYPE(AlarmRecord)
 
 #endif // TYPES_H
