@@ -173,3 +173,29 @@
 索引：`idx_alarms_started(started_ms DESC)`、`idx_alarms_device(device_id, started_ms DESC)`。
 
 启动载入：`SELECT … FROM alarms ORDER BY started_ms DESC, alarm_id DESC LIMIT 2000` → `AlarmManager::loadHistory()`；载入时**上次遗留的非 `Cleared` 告警**（`Active` / `Acknowledged`，说明上次监控端退出时还没恢复）一律置为 `Cleared`：`ended_ms = 本次启动时刻`、`message` 追加 `（监控端重启，自动关闭）`、回写库，日志 `[alarm] 历史告警：共 N 条；其中 K 条上次未恢复的活动告警已随监控端重启自动关闭`。告警与 `event` 报文均不写入 `telemetry` 表。
+
+## 通信质量统计口径（步骤9，监控端 `QualityStats` 实现约定）
+
+通信质量只统计**本次监控端运行期间**收到的报文与命令交互（纯内存，重启 / 重置统计后归零），不写 SQLite；界面卡片、设备质量表、悬停 ToolTip 与本表同源。
+
+| 统计项 | 口径（输入 → 规则） | 对应报文 / 字段 |
+|---|---|---|
+| 接收帧 | `Protocol::parseLine` 解析成功的帧（hello / telemetry / heartbeat / event / ack）；设备侧不应上送的 `cmd` 帧只写日志，不计入 | 任意合法帧；字节数 = 原始行长度 + 1（含 `\n`） |
+| 发送帧 | 监控端实际写入 socket 且能解析为 `cmd` 的帧（校验失败 / 未下发 / 设备离线即失败的不计） | `cmd`（`bytes` 含 `\n`） |
+| 非法 · 异常帧 | 传输层坏帧（单帧 > 4096 字节 / 缓冲 > 64 KB） + 协议校验失败（非 JSON、缺字段、非法 `type` / `status` / `state`、`device_id` 与绑定不符等 `badFrame`）；hello 绑定前到达的坏帧只计总数、不归属设备 | 任意非法报文 / 超长帧 |
+| 会话 | 每收到一次该设备的 `hello` 记 1 个会话 | `hello` |
+| 重连 | `max(0, 会话数 − 1)` | — |
+| 序号丢失 | 同一会话内 `telemetry.seq` 向前跳变时缺少的条数：`gap = seq − lastSeq − 1`；**`hello` 把 `lastSeq` 复位为 −1**，新会话从 1 递增不判丢包（与入库约定"重连后 seq 从 1 属正常重启"一致） | `telemetry.seq` |
+| 重复 | 同一会话内 `seq == lastSeq`，每次记 1；不回退 `lastSeq` | `telemetry.seq` |
+| 乱序 | 同一会话内 `seq < lastSeq` 且非重复，每次记 1；不回退 `lastSeq` | `telemetry.seq` |
+| 丢包率 / 完整率 | 丢包率 = `丢失 / (收到 telemetry + 丢失)`；完整率 = `1 − 丢包率`；心跳 / 事件 / hello 不参与 | `telemetry.seq` |
+| 掉线 / 超时掉线 | 在线 → 离线迁移各计 1 次（重复离线事件不多计）；离线原因为「心跳超时」的另计超时掉线（`DeviceRegistry` 12 s 超时判离线） | 连接断开 / 心跳超时 / 被新连接替换 |
+| 命令往返时延 | 命令发出到收到匹配 `ack`（`cmd_id + device_id` 配对成功）的毫秒差；`status=ok` 与 `status=error` 均计；超时、未送达、过期 / 迟到 `ack` 不计；同时记最近与最大值，平均值在界面按累计 / 次数计算 | `cmd.cmd_id` → `ack.cmd_id` |
+| 收发速率 | 5 s 滑动窗口平均（帧/s 与 字节/s，字节含 `\n`）；窗口未满 5 s 时按实际运行时长折算、最少按 1 s | 每条接收帧 / 每条发送命令帧 |
+| 在线设备 | 在线数 / 已登记设备数（在质量统计中出现过会话或帧的设备） | — |
+
+说明：
+
+- 序号异常只影响质量计数，不丢弃、不改写报文：`telemetry` 仍按原值入库并进入实时曲线（见「入库字段映射」）；`[warn] 序号重复 …`、序号跳变提示仍由 `DeviceRegistry` 写入日志；
+- 坏帧归属：`MainWindow` 维护 `peer(ip:port) → device_id` 映射（`onDeviceOnline` 插入，`onPeerDisconnected` 移除），`onBadFrame` 据此把异常帧计入对应设备；同一帧只计一次（协议层解析失败先记 RAW 日志，随后统一由 `badFrame` 计入异常帧总数，不在两处重复累加）；
+- 通信质量统计不依赖日志表：日志表是环形缓冲（上限 5000 条）且可暂停 / 清空 / 筛选，质量数字始终按收到的每一帧累计。

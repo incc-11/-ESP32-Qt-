@@ -17,7 +17,7 @@
 | 6 | SQLite 入库（DBThread 批量事务）+ 历史查询 + 导出 CSV | ✅ 已完成 |
 | 7 | 设备控制页：下发采样周期/阈值 + ACK 配对 + 3 s 超时 + 重试 | ✅ 已完成 |
 | 8 | 告警规则与告警中心（迟滞 / 双通道去重 / 确认 / SQLite 告警历史） | ✅ 已完成 |
-| 9 | 通信日志页 + 通信质量统计 | 待做 |
+| 9 | 通信日志页 + 通信质量统计（结构化报文日志 / 筛选 / 暂停 / 详情 / CSV 导出 + 6 项 KPI 与设备质量表） | ✅ 已完成 |
 | 10 | Release 打包、README、测试证据、报告与演示视频 | 待做 |
 
 ## 目录结构
@@ -29,16 +29,17 @@ common/                   设备端与 Qt 端共用代码
   linebuffer.h            字节流 → 行的分帧缓冲（半包/超长/溢出规则），Monitor 与 Simulator 共用
   common.pri              被 Monitor.pro / Simulator.pro include
 docs/protocol.md          协议字段、示例、会话与序号约定、入库字段映射、命令下发与应答约定
-docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线、步骤6 历史查询、步骤7 命令下发、步骤8 告警与告警中心）
+docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线、步骤6 历史查询、步骤7 命令下发、步骤8 告警与告警中心、步骤9 通信日志与通信质量）
 monitor/                  Qt 监控终端
   Monitor.pro
   main.cpp                命令行参数解析（[端口] [--db 数据库文件]）
-  mainwindow.h / .cpp     主窗口：QTabWidget（实时监控 / 告警中心 / 设备控制 / 历史数据）+ 状态栏 SQLite 状态 + 告警徽标
+  mainwindow.h / .cpp     主窗口：QTabWidget（实时监控 / 告警中心 / 设备控制 / 历史数据 / 通信日志）+ 状态栏 SQLite 状态 + 告警徽标
   core/types.h            DeviceState / TelemetryRecord / TelemetryRow / CommandRecord / DeviceEvent / AlarmRecord（含级别与状态枚举）
   core/deviceregistry.h/.cpp  设备注册表：在线状态、lastSeen、心跳超时、seq 连续性、deviceUpdated 节流刷新
   core/telemetrystore.h/.cpp  遥测历史缓冲：按设备存定长采样（1200 点）+ 指标元信息（名称/单位/颜色/小数位）
   core/commandmanager.h/.cpp  命令管理器：命令规格与校验、cmd_id 分配、ack 配对、3 s 超时、重发、设备离线即失败
   core/alarmmanager.h/.cpp    告警管理器：本地规则（阈值+迟滞+严重余量）、设备事件通道、双通道去重、确认、重启清理
+  core/qualitystats.h/.cpp    通信质量统计：收发帧/字节/异常帧、序号丢失/重复/乱序、丢包率与完整率、会话/重连/掉线、命令时延、5 s 滑动窗口速率（纯内存，按设备聚合）
   core/storage.h/.cpp     存储门面（主线程）：500 ms 合批缓冲、DBThread 管理、查询请求号、告警落库/载入、退出冲刷
   db/storageworker.h/.cpp 存储线程对象（DBThread）：独占 QSqlDatabase、建表建索引（telemetry + alarms）、批量事务 INSERT、历史 SELECT、告警 INSERT OR REPLACE / SELECT
   net/devicesession.h/.cpp    一条连接：按 '\n' 分帧（半包/粘包/超长保护）+ sendLine 写帧
@@ -47,10 +48,13 @@ monitor/                  Qt 监控终端
   model/historytablemodel.h/.cpp 历史表模型（QAbstractTableModel）：8 列只读、缺失指标显示 —、悬停看 payload
   model/commandlogmodel.h/.cpp   命令记录表模型（QAbstractTableModel）：7 列、等待/成功/失败/超时/未发送着色
   model/alarmtablemodel.h/.cpp   告警表模型（13 列，状态/级别着色、ToolTip）+ AlarmFilterProxyModel（视图/设备/级别筛选）
+  model/logtablemodel.h/.cpp     通信日志表模型（7 列：时间/方向/级别/设备/类型/摘要/字节，环形上限 5000 条）+ LogFilterProxyModel（方向/级别/设备/关键字筛选）
+  model/qualitytablemodel.h/.cpp 设备通信质量表模型（14 列：状态/收发帧/字节/丢包率/丢失/重复/乱序/异常/重连/掉线/时延/最近活跃，可排序、ToolTip 口径）
   ui/telemetrypanel.h/.cpp    实时监控面板：4 张数值卡片 + 4 张 QChart 曲线、时间窗、暂停、200 ms 刷新
   ui/historypage.h/.cpp       历史数据页：设备/时间筛选（预设 + 起止时间）、防抖查询、导出 CSV（UTF-8 BOM）
   ui/devicecontrolpage.h/.cpp 设备控制页：目标设备跟随设备表、下发采样周期/阈值、最近命令结果、“重试上次”、命令记录表
   ui/alarmcenterpage.h/.cpp   告警中心页：活动/未确认/已恢复计数、视图/设备/级别筛选、确认选中/全部确认、生效阈值卡片
+  ui/commlogpage.h/.cpp       通信日志页：6 张 KPI 卡片、设备质量表、报文日志（筛选/搜索/暂停/清空/导出 CSV）+ 选中行报文详情
 simulator/                设备模拟器（独立子工程，产出 bin/Simulator.exe）
   Simulator.pro
   main.cpp                命令行参数解析（--host/--port/--nodes/--period/--start）
@@ -66,6 +70,7 @@ scripts/                  验证脚本（不依赖模拟器 GUI）
   sim_cmd_check.py        步骤7：假监控端直接给模拟器下发 5 条命令，验证设备侧 code=0/1/2 与周期切换
   fake_alarm_device.py    步骤8：固定温度序列的假设备 hys-01，验证迟滞/峰值/设备事件/去重
   alarm_check.py          步骤8：读取 SQLite alarms 表（状态/级别/峰值/阈值/时间/采样数），支持 --json
+  comm_probe.py           步骤9：通信质量探针 probe-01（跳号/重复/乱序/非法 JSON/断开重连/心跳超时 + 可选 cmd→ack），核对通信日志页口径
 bin/                      可执行文件输出目录（已 gitignore）；运行时数据库在 bin/data/monitor.db
 ```
 
@@ -84,7 +89,8 @@ MainWindow  <── queued signals ──  DeviceServer
  ├─ AlarmManager (本地规则 + 设备事件双通道 / 去重 / 确认 / 重启清理)
  │    └─ AlarmCenterPage ── AlarmTableModel (+ AlarmFilterProxyModel)
  ├─ HistoryPage ── HistoryTableModel           DBThread（QThread）
- └─ QPlainTextEdit (通信日志)                  StorageWorker（独占 QSqlDatabase "monitor_storage"）
+ ├─ QualityStats (通信质量累计 / 5 s 速率窗口)  StorageWorker（独占 QSqlDatabase "monitor_storage"）
+ │    └─ CommLogPage（KPI 卡片 / 质量表 / 报文日志 / 详情）
                                                  ├─ INSERT 批量事务（10 Hz×N 台设备合并写入）
                                                  ├─ SELECT 历史查询（COUNT + LIMIT 分页）
                                                  ├─ 告警 INSERT OR REPLACE（触发 / 确认 / 恢复 / 重启清理）
@@ -97,6 +103,7 @@ MainWindow  <── queued signals ──  DeviceServer
 - **命令通道**：`CommandManager` 在主线程负责校验、`cmd_id` 分配、3 s 超时与重试；`sendRequested` 经队列连接转到 NetThread 调用 `DeviceServer::sendCommand()` → `DeviceSession::sendLine()` 写 socket；设备 `ack` 由 `DeviceServer::ackReceived` 排队回主线程，再按 `cmd_id + device_id` 配对；不匹配/已过期的 ack 只走 `lateAck` 写日志；
 - **告警**：`AlarmManager` 在主线程，遥测经 `TelemetryStore` 后同步评估本地规则，`DeviceServer::eventReceived` 排队回主线程进设备事件通道；`alarmPersist` → `Storage::saveAlarm()` → 队列连接写 DBThread；开库成功后 `Storage::requestAlarms()` 取回历史，`alarmsLoaded` 排队回主线程交给 `AlarmManager::loadHistory()`；
 - **数据库连接只在 DBThread 里创建和使用**：`QSqlDatabase::addDatabase("QSQLITE", "monitor_storage")` 在 `StorageWorker::open()`（跑在 DBThread）中调用，主线程从不碰 `QSqlDatabase`；跨线程只传结构体与请求号；
+- **通信日志**：`MainWindow::logEntry(LogEntry)` 是唯一日志入口，把同一事件同时写进两处——实时监控页下方的 `QPlainTextEdit` 文本日志（格式与步骤2~8 完全一致）和通信日志页的结构化日志表；质量数字由主线程的 `QualityStats` 在收到帧/发出命令/掉线/收到 ack 时同步累计，通信日志页 1 s 定时刷新卡片与质量表（见下文步骤9）；
 - 跨线程的结构体（`DeviceState`、`TelemetryRecord`、`TelemetryRow`、`QVector<TelemetryRow>`、`DeviceEvent`、`AlarmRecord`、`QVector<AlarmRecord>`）在构造时用 `qRegisterMetaType` 注册；
 - 退出顺序：`MainWindow` 先用 `BlockingQueuedConnection` 调 `DeviceServer::shutdown()` 并回收 NetThread（不再有新遥测），再调 `Storage::shutdown()` 把缓冲剩余数据阻塞写库、在 DBThread 内关库并 `removeDatabase`，最后 `quit()/wait()` 回收 DBThread。
 
@@ -193,6 +200,135 @@ mingw32-make SHELL=cmd.exe -j4
 3. 不经过 Monitor 验证 `cmd`：`python scripts/fake_monitor.py 16`（先用 `taskkill /IM Monitor.exe` 停掉监控端，模拟器会每 3 s 重试接入）。实测：`ack c-test-1 ok 0 sample_period_ms=500`、`ack c-test-2 error 1 未知命令：no_such_cmd`，且 sim-01 的遥测间隔从 `1.0 s` 变为 `0.5 s`。
 
 界面截图：`docs/screenshots/step4_simulator.png`、`docs/screenshots/step4_monitor_with_simulator.png`。
+
+## 通信日志页与通信质量统计（步骤9）
+
+### 界面布局（当前）
+
+顶部 `QTabWidget` 增加第五个页签 `通信日志`，顺序为 `实时监控 / 告警中心 / 设备控制 / 历史数据 / 通信日志`。页内为垂直 `QSplitter`（初始 300 / 470）：上部是 KPI 卡片 + 设备通信质量表，下部是报文日志（工具栏 + 日志表 + 选中行报文详情）。
+
+```
+┌ 实时监控 ┬ 告警中心 ┬ 设备控制 ┬ 历史数据 ┬ 通信日志 ─────────────────────────────────────────────┐
+│ 通信日志与通信质量  按帧与设备汇总收发质量（口径见卡片 / 质量表悬停提示）· 统计只保存在本次运行内存中   已暂停 · 待显示 136 条  日志 445 条（筛选后 445 条 · 上限约 5,000）│
+│ ┌ 接收帧 ─────────┐┌ 发送帧 ─────────┐┌ 非法 · 异常帧 ──┐┌ 序号完整率 ──────┐┌ 命令往返时延 ───┐┌ 在线设备 ────────┐│
+│ │ 183 帧          ││ 1 帧            ││ 1 帧            ││ 98.0%            ││ 11.0 ms          ││ 3 / 4 台          ││
+│ │ 3.6 帧/s · 116 B││ 0.0 帧/s · 累计 113 B││ 占接收 0.55% · 每千帧 5.5 次 ││ 收到 149 · 丢失 3 · 重复 1 · 乱序 1 ││ 最近 11 ms · 最大 11 ms · 1 次 ack ││ 会话 5 次 · 掉线 2 次（超时 1）││
+│ └─────────────────┘└─────────────────┘└─────────────────┘└──────────────────┘└──────────────────┘└───────────────────┘│
+│ 设备通信质量  每个设备一行 · 点击表头排序 · 丢包率按遥测序号缺口计算 · 悬停行查看完整统计口径    设备 4 台 · 在线 3 · 收帧 888 · 异常 1  [重置统计]│
+│ ┌────────┬──────┬─────┬────┬────────┬──────┬────┬────┬────┬────┬────┬────┬──────────┬──────────┐│
+│ │ 设备    │ 状态 │ 收帧│ 发帧│ 收字节 │ 丢包率│ 丢失│ 重复│ 乱序│ 异常│ 重连│ 掉线│ 平均时延  │ 最近活跃  ││
+│ │ probe-01│ 离线 │ 13  │ 0  │ 1.6 KB │ 21.4%│ 3  │ 1  │ 1  │ 1  │ 1  │ 2  │ —        │ 37 秒前  ││
+│ │ sim-01  │ 在线 │ 57  │ 1  │ 6.4 KB │ 0.0% │ 0  │ 0  │ 0  │ 0  │ 0  │ 0  │ 11.0 ms  │ 刚刚     ││
+│ └────────┴──────┴─────┴────┴────────┴──────┴────┴────┴────┴────┴────┴────┴──────────┴──────────┘│
+│ 报文日志  按帧记录收发原始报文；连接 / 告警 / 命令 / 异常等系统条目同表呈现   方向[全部方向▾] 级别[全部级别▾] 设备[全部设备▾] [搜索摘要 / 类型 / 原始报文] [暂停][清空][导出 CSV]│
+│ ┌───────────────┬────┬────┬────────┬─────────┬──────────────────────────────────────┬─────┬──────────────────────────────┐│
+│ │ 时间           │方向│级别│ 设备    │ 类型    │ 摘要                                  │ 字节│ 报文详情                      ││
+│ │ 13:32:16.523  │系统│信息│ sim-01 │ CMD     │ [cmd] → sim-01 set_sample_period(ms=1000) cmd_id=cmd-0001 │ — │ 2026-12-30 13:32:16.533 发送 信息 设备 sim-01 类型 CMD 113 字节 ││
+│ │ 13:32:16.523  │发送│信息│ sim-01 │ CMD     │ → sim-01 set_sample_period(ms=1000) cmd_id=cmd-0001       │ 113 │ {"cmd_id":"cmd-0001","device_id":"sim-01","name":"set_sample_period",…} ││
+│ │ 13:32:16.533  │接收│成功│ sim-01 │ ACK     │ cmd_id=cmd-0001 ok code=0 · sample_period_ms=1000         │ 125 │ （QPlainTextEdit 只读等宽，不换行，可滚动 / 复制）││
+│ └───────────────┴────┴────┴────────┴─────────┴──────────────────────────────────────┴─────┴──────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **标题行**：标题 + 口径提示 + 右侧 `已暂停 · 待显示 N 条`（琥珀粗体，仅暂停时可见）与 `日志 N 条（筛选后 M 条 · 上限约 5,000）`；
+- **6 张 KPI 卡片**（`QFrame#statCard`：标题 11 px 灰 + 数值 18 px 粗 + 副行 11 px 灰；每张卡悬停 ToolTip 写口径）：
+  - `接收帧`：`N 帧` / `X 帧/s · 平均 Y B/帧`；
+  - `发送帧`：`N 帧` / `X 帧/s · 累计 B`；
+  - `非法 · 异常帧`：`N 帧` / `占接收 X% · 每千帧 Y 次`（有坏帧红字；=0 且已收帧绿字；无合法接收帧时提示"尚无合法接收帧"）；
+  - `序号完整率`：`XX.X%` / `收到 N · 丢失 N · 重复 N · 乱序 N`（无丢失绿；丢包率 ≥ 5% 红、否则琥珀；尚未收到遥测显示 `—`）；
+  - `命令往返时延`：`X ms`（平均）/ `最近 X ms · 最大 Y ms · N 次 ack`（无 ack 显示 `—`；平均 > 500 ms 琥珀否则绿）；
+  - `在线设备`：`在线 / 已登记 台` / `会话 N 次 · 掉线 N 次（超时 N）`（全部在线绿、部分在线琥珀）；
+- **设备通信质量表**（`QualityTableModel`，14 列）：`设备 / 状态 / 收帧 / 发帧 / 收字节 / 丢包率 / 丢失 / 重复 / 乱序 / 异常 / 重连 / 掉线 / 平均时延 / 最近活跃`；`QSortFilterProxyModel` 排序启用（默认按设备名升序，点击表头切换）；设备集合不变时原位 `dataChanged` 刷新，不打断排序与选中；状态 `在线` 绿 / `离线` 灰；丢包率 0 绿、≥ 5% 红、其余琥珀，无遥测 `—`；异常帧 > 0 红字；悬停行 ToolTip 给出该设备的完整计数（各类型帧数、收发字节、丢失公式 `丢失 / (收到 + 丢失)`、重连 = 会话 − 1、掉线含超时、平均/最近/最大时延与 ack 次数）；右上 `重置统计` 清空计数与速率窗口（日志保留），重置时**仍在线设备的在线状态保留**（不重新发 hello，重新置灰会被误显示为离线）；
+- **报文日志工具栏**：标题「报文日志」+ 说明 + `方向`（全部方向 / 接收 RX / 发送 TX / 系统 SYS）+ `级别`（全部级别 / 错误 / 警告 / 成功 / 信息）+ `设备`（全部设备 + 设备清单，随新设备动态补齐）+ 搜索框（`摘要 / 类型 / 设备 / 原始报文` 子串，忽略大小写）+ `暂停/继续` + `清空` + `导出 CSV`；
+- **报文日志表**（`LogTableModel` + `LogFilterProxyModel`，7 列）：`时间 HH:mm:ss.zzz / 方向 / 级别 / 设备 / 类型 / 摘要 / 字节(bytes 含结尾 '\n'，系统条目显示 —)`；方向着色：接收蓝 `#1d4ed8`、发送青 `#0f766e`、系统灰；级别着色：信息灰、成功绿 `#15803d`、警告琥珀 `#b45309`、错误红 `#b91c1c`；错误行浅红底 `#fef2f2`、警告行浅琥珀底 `#fffbeb`；摘要按级别着色；悬停显示完整摘要与原文；
+- **报文详情**（右下 `QFrame#detailCard`）：`报文详情` 标题 + 一行元信息（`日期 时间　方向　级别　设备 X　类型 Y　N 字节 / 系统条目`）+ 只读等宽 `QPlainTextEdit`（不换行，横滚）显示该条原文：接收/发送帧为原始 JSON 报文，系统条目为整行日志文本；在日志表选中一行即刷新；
+- **自动跟随**：追加前视图在底部才自动滚到最新（用户向上翻看历史时不抢滚动条）；改筛选条件、暂停后点继续、页签重新切回（此前处于贴底状态）都会回到最新一条；隐藏期间沿用隐藏前的跟随状态（`m_followTail` + `showEvent`），不会被"隐藏时滚动条范围不更新"卡住；
+- **清空**：清空日志表、暂停缓冲与详情，不影响质量统计。
+
+### 统计口径（`QualityStats`，界面卡片 / 表格 / ToolTip / 文档同源）
+
+| 指标 | 口径 | 记录入口（主线程） |
+|---|---|---|
+| 接收帧 | `Protocol::parseLine` 解析成功的帧：hello / telemetry / heartbeat / event / ack（设备侧不应上送的 cmd 帧只记日志，不计接收帧也不在此计异常帧，由随后的 `badFrame` 统一计） | `MainWindow::onRawLine` → `recordHello / recordTelemetry / recordHeartbeat / recordEvent / recordAck` |
+| 发送帧 | 监控端实际发出并成功解析为 `cmd` 的帧（被校验拒绝 / 未下发 / 设备离线的不算） | `onRawTxLine` → `recordCommandTx` |
+| 非法 · 异常帧 | 传输层坏帧（帧超长 / 接收缓冲溢出） + 协议层校验失败（非 JSON、缺字段、未知类型、非法值、方向错误等） | `MainWindow::onBadFrame` → `recordBadFrame(deviceId)`；`deviceId` 由 `peer → device_id` 映射（hello 绑定后插入、`onPeerDisconnected` 移除）归属，hello 之前的坏帧只计总数、不归属设备 |
+| 序号丢失 | 同一会话（两次 hello 之间）`telemetry.seq` 向前跳变时缺少的条数：`gap = seq − lastSeq − 1`；`hello` 把 `lastSeq` 复位为 −1，新会话从 1 重新计数不算丢包 | `recordTelemetry` |
+| 重复 / 乱序 | `seq == lastSeq` 记重复 1；`seq < lastSeq` 且非重复记乱序 1；只单列，**不计入丢失**，也不回退 `lastSeq` | `recordTelemetry` |
+| 丢包率 / 完整率 | 丢包率 = `丢失 / (收到遥测 + 丢失)`；完整率 = `1 − 丢包率`（心跳、事件、hello 不参与） | `DeviceQuality::lossRate / completeness` |
+| 会话 / 重连 | 会话 = 该设备 hello 次数；重连 = `max(0, 会话 − 1)` | `recordHello` |
+| 掉线 / 超时掉线 | 在线 → 离线的状态迁移各计 1 次（重复离线事件不多计）；离线原因含「心跳超时」另计 `timeoutOffline` | `onDeviceOnline` / `onDeviceOffline` → `setOnline` |
+| 命令往返时延 | 命令发出 → 收到匹配 ack 的毫秒差（`status=ok` 与 `status=error` 均计入；超时 / 未送达不计）；平均 = 累计 / ack 次数，另记最近与最大 | `onCommandFinished`（Ok/Error）→ `recordRtt` |
+| 收发速率 | 5 s 滑动窗口（`kRateWindowMs = 5000`，每条样本入队并剔除滑出窗口者，队列上限 20000）；窗口未满 5 s 时按实际运行秒数折算、最少按 1 s | `rxFramesPerSec / txFramesPerSec / rxBytesPerSec / txBytesPerSec` |
+| 重置统计 | 清零全部计数、速率窗口与起点；仍在线设备保留在线状态；日志表与已记录日志不受影响（"统计只保存在本次运行内存中"，重启归零） | `CommLogPage::onResetStats` → `reset` |
+
+### 结构化日志（`LogEntry` / `LogTableModel`）
+
+- **同一事件源**：`MainWindow::logEntry(const LogEntry &)` 是统一出口——同一事件既写实时监控页下方的 `QPlainTextEdit` 文本日志（格式与步骤 2~8 完全一致：`[online]`、`[rx]`、`[tx]`、`[cmd]`、`[alarm]`、`[bad]` …），又调用 `CommLogPage::appendEntry` 写入通信日志页；`logLine()` 仅写文本日志（现在只用于 `[data]` 行：遥测的结构化记录已由 `onRawLine` 的 `TELEMETRY` 帧条目承担，避免同一条遥测在日志表里重复两行）；
+- `LogEntry`：`ms`（毫秒时间戳）、`direction`（`LogDirection::Rx / Tx / Sys`）、`level`（`LogLevel::Info / Ok / Warn / Error`）、`deviceId`、`type`（大写标签）、`summary`（表格摘要）、`text`（系统条目整行文本）、`raw`（报文原始 JSON 行）、`peer`、`bytes`（帧字节数，含 '\n'）；已用 `Q_DECLARE_METATYPE` 注册；
+- 条目来源：
+
+| 事件 | 方向 | 级别 | 类型 | 摘要示例 |
+|---|---|---|---|---|
+| 收到的合法帧 | 接收 | 信息（ack ok 成功；event sensor_fault critical / 协议错误 警告 / 错误） | `HELLO` / `TELEMETRY` / `HEARTBEAT` / `EVENT` / `ACK` / `RAW` | `fw=1.0 sensors=[temp humi …]`、`seq=195 temp=35.7 humi=41.8 light=1095 co2=594`、`ev threshold active warning · msg`、`cmd_id=cmd-0001 ok code=0 · sample_period_ms=1000` |
+| 协议校验失败 / 传输层坏帧 | 系统 | 警告（解析失败条目 RAW）/ 错误（`[bad]` 条目） | `RAW` / `BAD` | `未通过协议解析：JSON 解析失败：unterminated object（偏移 52）`、`[bad] 127.0.0.1:32174 \| JSON 解析失败：…` |
+| 发出的命令帧 | 发送 | 信息 | `CMD` | `→ sim-01 set_sample_period(ms=1000) cmd_id=cmd-0001` |
+| 命令入队 / ack 成功 / 失败超时 / 迟到 ack | 系统 | 信息 / 成功 / 错误 / 警告 | `CMD` | `[cmd] ack ✓ … 成功 11 ms`、`[cmd] 超时 …`、`[cmd] 忽略 ack…` |
+| 监听 / 连接 / 断开 / 备注 | 系统 | 信息 / 警告 / 错误 | `LISTEN` / `ONLINE` / `OFFLINE` / `NOTE` | `[online] sim-01 peer=…`、`[offline] probe-01 原因：心跳超时（12000 ms 内无任何有效报文）` |
+| 序号异常 / 未知设备 | 系统 | 警告 | `SEQ` / `DROP` | `[warn] 序号重复 …` |
+| 告警触发 / 确认 / 恢复、事件 | 系统 | 警告（严重/错误 为错误）/ 信息 / 成功 | `ALARM` / `EVENT` | `[alarm] 触发 alm-0004 …`、`[event] sim-01 sensor_fault …` |
+| 数据库、导出、设备控制提示 | 系统 | 成功 / 错误 / 信息 | `DB` / `EXPORT` / `CMD` | `[export] 通信日志已导出 665 条 → …` |
+
+- **环形上限**：`LogTableModel::kMaxRows = 5000`，`kDropRows = 200`——超过 `5000 + 200` 时一次性 `beginRemoveRows(0, 199)` 丢弃最旧一批（不逐条移除，避免频繁布局）；导出与计数均以当前模型（筛选后）为准；
+- **暂停**：暂停期间新条目进入 `CommLogPage::m_pending`（上限 `kMaxPending = 5000`，超过时一次丢最旧 10%），标题行右侧显示 `已暂停 · 待显示 N 条`，日志表不追加；点 `继续` 时 `appendBatch` 一次补入并滚到底部；暂停不影响质量统计（统计按帧实时累计，不是从日志表算的）。
+
+### 筛选、详情与导出
+
+- 四个筛选条件为**与**关系：方向精确匹配、级别精确匹配、设备精确匹配（空 / −1 = 全部）、关键字对 `summary / type / deviceId / raw` 做忽略大小写子串匹配；改动任一条件后定位到最新一条匹配记录，计数标签显示 `日志 总条数（筛选后 M 条 · 上限约 5,000）`；
+- 选中行 → 右下详情刷新（用 `QItemSelectionModel::selectionChanged` 而不是 `currentRowChanged`：鼠标按下时 `currentRowChanged` 早于行选择命令发出，此刻 `hasSelection()` 仍为 false，会读不到选中行）；被筛掉的选中行会自动清空详情；
+- **导出 CSV**（`导出 CSV`）：导出**当前筛选结果**（按显示顺序），默认路径 `<exe目录>/data/exports/commlog_yyyyMMdd_HHmmss.csv`，可改路径；编码 UTF-8 **带 BOM**，行尾 CRLF，8 列：
+
+```csv
+时间,方向,级别,设备,类型,字节,摘要,原始报文
+2026-12-30 13:32:16.533,接收,成功,sim-01,ACK,125,"cmd_id=cmd-0001 ok code=0 · sample_period_ms=1000","{""type"":""ack"",""device_id"":""sim-01"",…}"
+```
+
+  - 时间 `yyyy-MM-dd HH:mm:ss.zzz`，方向 / 级别为中文（接收/发送/系统；信息/成功/警告/错误），字段按 CSV 规则转义（双引号翻倍、含逗号/引号/换行时加引号）；系统条目字节列留空；导出完成 / 失败（含"当前筛选结果为空，无可导出条目"）通过 `notice` 信号写回主日志 `[export] …`（成功绿 / 失败红）；
+  - 导出只读内存日志模型，不写 SQLite；脚本 `comm_probe.py` 与导出文件可用于离线核对。
+
+### 步骤9 验证（当前）
+
+```bash
+export PATH="/c/Qt/Qt5.12.11/5.12.11/mingw73_64/bin:$PATH"
+# ① 干净验证库启动 Monitor（避免污染演示库 bin/data/monitor.db）
+./bin/Monitor.exe 9000 --db build/s9_final.db
+# ② 3 节点模拟器
+./bin/Simulator.exe --start --nodes 3 --period 1000 --port 9000
+# ③ 探针（跳号/重复/乱序/非法 JSON/断开重连/心跳超时；--hold > 12 s 才会看到超时离线）
+python scripts/comm_probe.py 9000 --device probe-01 --hold 20
+```
+
+`comm_probe.py` 时间线：会话 1 `hello` → `seq=1..4` 正常 → `seq=8`（缺 5,6,7：丢失 3）→ `seq=8`（重复 1）→ `seq=7`（乱序 1）→ `seq=9`、`seq=10` → 一行缺右括号的非法 JSON（非法帧 1，归属 probe-01 异常 1）→ 主动断开（掉线 1）→ 1.6 s 后重连 `hello`（会话 2，重连 1）→ `seq=1,2`（新会话从头，不判丢包）→ 静默等待 12 s 心跳超时判离线（掉线 2，其中超时 1）；脚本后台线程收到 `cmd` 后 2 ms 回 `ack ok`，可用于统计命令时延。
+
+实测记录（最终版 `bin/Monitor.exe`，2026-12-30 13:31~13:37，验证库 `build/s9_final.db` / `build/s9_reset.db`，主库 `bin/data/monitor.db` 未动）：
+
+| 检查项 | 结果 |
+|---|---|
+| 探针统计口径 | 探针结束后质量表 `probe-01` 行：`离线 / 收帧 13 / 发帧 0 / 收字节 1.6 KB / 丢包率 21.4% / 丢失 3 / 重复 1 / 乱序 1 / 异常 1 / 重连 1 / 掉线 2 / 平均时延 —`；对应 KPI `序号完整率 97.3%（收到 107 · 丢失 3 · 重复 1 · 乱序 1）`、`非法 · 异常帧 1 帧（占接收 0.77% · 每千帧 7.7 次）`、`在线设备 3 / 4 台（会话 5 次 · 掉线 2 次（超时 1））`——丢失 3 / (11 + 3) = 21.4%、完整率 97.3% 与手算一致（截图 `step9_commlog_overview.png`） |
+| 命令往返时延 | 设备控制页对 `sim-01` 下发采样周期 1000 ms：`[cmd] ack ✓ cmd_id=cmd-0001 sim-01 set_sample_period(ms=1000) 成功 11 ms`；`发送帧 1 帧（累计 113 B）`、`命令往返时延 11.0 ms（最近 11 ms · 最大 11 ms · 1 次 ack）`、`sim-01 发帧 1 / 平均时延 11.0 ms`；日志表同屏可见 `系统 CMD [cmd] → …`、`发送 CMD → sim-01 set_sample_period(ms=1000) cmd_id=cmd-0001`、`接收 ACK cmd_id=cmd-0001 ok code=0 …`、`系统 CMD [cmd] ack ✓ …` 四条（截图 `step9_commlog_overview.png`） |
+| 关键字筛选 + 详情 | 搜索框输入 `cmd-0001` → 只剩 4 行（3 条 CMD 系统/发送条目 + 1 条 ACK 帧）；点选「发送」行：详情元信息 `2026-12-30 13:32:16.533　发送　信息　设备 sim-01　类型 CMD　113 字节`，原文 `{"cmd_id":"cmd-0001","device_id":"sim-01","name":"set_sample_period",…}`（截图 `step9_keyword_detail.png`） |
+| 级别筛选 + 详情 | 级别切「错误」→ `日志 939 条（筛选后 1 条）`，只剩 `13:31:39.152 系统 错误 probe-01 BAD [bad] 127.0.0.1:32174 \| JSON 解析失败：unterminated object（偏移 52）`，选中行详情 `类型 BAD　系统条目` + 原文（截图 `step9_filter_error.png`） |
+| 暂停 / 继续 | 点「暂停」：按钮变「继续」、标题行显示 `已暂停 · 待显示 136 条`、日志表停在 `日志 445 条（筛选后 445 条）`、质量表与 KPI 照常每秒刷新（截图 `step9_paused.png`）；点「继续」：缓冲一次补入，提示消失、按钮恢复「暂停」、表格回到底部 `日志 624 条（筛选后 624 条）`（截图 `step9_resumed.png`） |
+| 导出 CSV | 点「导出 CSV」→ 原生保存对话框默认 `bin/data/exports/commlog_20261230_133423.csv`，回车确认：`[export] 通信日志已导出 665 条 → …\bin\data\exports\commlog_20261230_133423.csv`（绿色成功条目，截图 `step9_exported.png`）；文件 154713 字节：UTF-8 BOM、666 行 CRLF（表头 + 665 数据行）、每行 8 列、表头 `时间,方向,级别,设备,类型,字节,摘要,原始报文`；方向 接收 625 / 系统 39 / 发送 1，级别 信息 638 / 警告 14 / 成功 12 / 错误 1；类型 TELEMETRY 515、HEARTBEAT 98、SYS 11、HELLO 7、ONLINE 7、ALARM 6、EVENT 6、OFFLINE 4、SEQ 3、CMD 3、LISTEN/DB/RAW/BAD/ACK 各 1；非空原始报文 626 行（= 接收 625 + 发送 1）全为 JSON |
+| 重置统计 | 点「重置统计」：KPI 全部归零（`0 帧`、`非法 0 帧 / 无非法或异常帧`、`序号完整率 — / 尚未收到 telemetry 遥测帧`、`命令时延 — / 暂无 ack`），质量表 `收帧 0 / 收字节 0 B / 丢包率 —`，但 3 台模拟节点仍显示 `在线`、`在线设备 3 / 3 台（会话 0 次 · 掉线 0 次（超时 0））`，`日志 43 条` 不受影响（截图 `step9_reset_stats.png`）——修正了"重置后在线设备被误显示为离线"的问题（`reset()` 保留在线设备的在线标记）；探针 `probe-01` 因重置后没有再发 hello，不再出现在质量表中，直到它再次 hello |
+| 其余交互 | 搜索框的清除图标（`clearButtonEnabled`）清空关键字后立即恢复全量；`清空` 清空日志表 / 暂停缓冲 / 详情；表头排序（点击列头升/降序）与选中不随 1 s 刷新丢失（设备集合不变时原位 `dataChanged`）；详情选中在 `selectionChanged` 上刷新（`currentRowChanged` 在鼠标按下时 `hasSelection()` 为假，会读不到选中行）；`db_check.py` 复核主库 `bin/data/monitor.db` 未受影响（3141 行 / 4 设备 / `user_version=2` / `quick_check=ok`） |
+
+界面截图：`docs/screenshots/step9_commlog_overview.png`（通信日志页总览：6 张 KPI 卡片 + 4 台设备质量表 + CMD/ACK 日志行）、
+`docs/screenshots/step9_keyword_detail.png`（关键字 `cmd-0001` 筛选 + 发送 CMD 帧详情）、
+`docs/screenshots/step9_filter_error.png`（级别=错误 + BAD 条目详情）、
+`docs/screenshots/step9_paused.png`（暂停：待显示 136 条）、
+`docs/screenshots/step9_resumed.png`（继续：缓冲补入后 624 条）、
+`docs/screenshots/step9_exported.png`（导出 665 条成功提示）、
+`docs/screenshots/step9_reset_stats.png`（重置统计后仍保持在线）。
 
 ## 告警规则与告警中心（步骤8）
 
