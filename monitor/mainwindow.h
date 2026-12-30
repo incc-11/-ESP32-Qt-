@@ -12,6 +12,8 @@ class QSortFilterProxyModel;
 class QTabWidget;
 class QTableView;
 class QThread;
+class AlarmCenterPage;
+class AlarmManager;
 class CommandManager;
 class DeviceControlPage;
 class DeviceServer;
@@ -21,12 +23,13 @@ class Storage;
 class TelemetryPanel;
 class TelemetryStore;
 
-// 主窗口（步骤7 布局）：
+// 主窗口（步骤8 布局）：
 //   顶部 QTabWidget：
 //     - 实时监控：上 = 实时监控面板（4 卡片 + 4 曲线），下 = 设备表 | 通信日志
+//     - 告警中心：本地规则（阈值+迟滞）与设备 event 双通道告警，确认/恢复、阈值展示、筛选
 //     - 设备控制：下发采样周期/阈值，命令记录表（等待 ack / 成功 / 失败 / 超时）
 //     - 历史数据：SQLite 历史查询（设备/时间筛选 + 导出 CSV）
-//   状态栏右侧：SQLite 状态灯（SQLite OK · N 条）+ 监听/帧统计；标题栏在开库成功后追加 "SQLite OK"
+//   状态栏右侧：告警徽标（活动/未确认）+ SQLite 状态灯 + 监听/帧统计；标题栏在开库成功后追加 "SQLite OK"
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -63,6 +66,11 @@ private slots:
     void onCommandFinished(const CommandRecord &rec);
     void onLateAck(const QString &cmdId, const QString &deviceId, bool ok, int code,
                    const QString &msg);
+    void onDeviceEvent(const DeviceEvent &ev);
+    void onAlarmTriggered(const AlarmRecord &rec);
+    void onAlarmAcknowledged(const AlarmRecord &rec);
+    void onAlarmRecovered(const AlarmRecord &rec);
+    void onAlarmCountsChanged(int active, int unacked, int cleared);
 
 private:
     void buildUi();
@@ -75,7 +83,9 @@ private:
     QLabel *m_status = nullptr;
     QLabel *m_summary = nullptr;
     QLabel *m_dbLabel = nullptr;
+    QLabel *m_alarmLabel = nullptr;
     QTabWidget *m_tabs = nullptr;
+    int m_alarmTab = -1;
     QTableView *m_table = nullptr;
     DeviceTableModel *m_model = nullptr;
     QSortFilterProxyModel *m_proxy = nullptr;
@@ -85,6 +95,8 @@ private:
     HistoryPage *m_history = nullptr;
     CommandManager *m_commands = nullptr;
     DeviceControlPage *m_control = nullptr;
+    AlarmManager *m_alarmManager = nullptr;
+    AlarmCenterPage *m_alarmPage = nullptr;
 
     QString m_dbPath;
     quint16 m_port = 0;

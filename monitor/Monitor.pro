@@ -14,6 +14,7 @@ INCLUDEPATH += $$PWD $$PWD/net $$PWD/core $$PWD/model $$PWD/ui $$PWD/db
 HEADERS += \
     mainwindow.h \
     core/types.h \
+    core/alarmmanager.h \
     core/commandmanager.h \
     core/deviceregistry.h \
     core/storage.h \
@@ -21,9 +22,11 @@ HEADERS += \
     db/storageworker.h \
     net/deviceserver.h \
     net/devicesession.h \
+    model/alarmtablemodel.h \
     model/commandlogmodel.h \
     model/devicetablemodel.h \
     model/historytablemodel.h \
+    ui/alarmcenterpage.h \
     ui/devicecontrolpage.h \
     ui/historypage.h \
     ui/telemetrypanel.h
@@ -31,6 +34,7 @@ HEADERS += \
 SOURCES += \
     main.cpp \
     mainwindow.cpp \
+    core/alarmmanager.cpp \
     core/commandmanager.cpp \
     core/deviceregistry.cpp \
     core/storage.cpp \
@@ -38,9 +42,11 @@ SOURCES += \
     db/storageworker.cpp \
     net/deviceserver.cpp \
     net/devicesession.cpp \
+    model/alarmtablemodel.cpp \
     model/commandlogmodel.cpp \
     model/devicetablemodel.cpp \
     model/historytablemodel.cpp \
+    ui/alarmcenterpage.cpp \
     ui/devicecontrolpage.cpp \
     ui/historypage.cpp \
     ui/telemetrypanel.cpp

@@ -1,9 +1,11 @@
 #include "mainwindow.h"
+#include "core/alarmmanager.h"
 #include "core/commandmanager.h"
 #include "core/storage.h"
 #include "core/telemetrystore.h"
 #include "model/devicetablemodel.h"
 #include "net/deviceserver.h"
+#include "ui/alarmcenterpage.h"
 #include "ui/devicecontrolpage.h"
 #include "ui/historypage.h"
 #include "ui/telemetrypanel.h"
@@ -72,6 +74,8 @@ MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
     m_storage = new Storage(this);
     // 命令管理器也在 buildUi 前建好：设备控制页直接连它的信号
     m_commands = new CommandManager(this);
+    // 告警管理器（步骤8）：本地规则 + 设备事件；告警中心页、日志、SQLite 落库都接它
+    m_alarmManager = new AlarmManager(this);
 
     buildUi();
 
@@ -129,10 +133,29 @@ MainWindow::MainWindow(quint16 port, const QString &dbPath, QWidget *parent)
     connect(m_commands, &CommandManager::commandFinished, this, &MainWindow::onCommandFinished);
     connect(m_commands, &CommandManager::lateAck, this, &MainWindow::onLateAck);
 
+    // ---- 告警（步骤8）：规则/设备事件 -> 日志 + 告警中心（页面自己连）+ SQLite 持久化 ----
+    connect(m_server, &DeviceServer::eventReceived, this, &MainWindow::onDeviceEvent);
+    connect(m_alarmManager, &AlarmManager::alarmTriggered, this, &MainWindow::onAlarmTriggered);
+    connect(m_alarmManager, &AlarmManager::alarmAcknowledged, this, &MainWindow::onAlarmAcknowledged);
+    connect(m_alarmManager, &AlarmManager::alarmRecovered, this, &MainWindow::onAlarmRecovered);
+    connect(m_alarmManager, &AlarmManager::countsChanged, this, &MainWindow::onAlarmCountsChanged);
+    connect(m_alarmManager, &AlarmManager::note, this, [this](const QString &text) {
+        logLine(QStringLiteral("[alarm] %1").arg(text));
+    });
+    connect(m_alarmManager, &AlarmManager::historyLoaded, this,
+            [this](int total, int closedStale) {
+                logLine(QStringLiteral("[alarm] 历史告警：共 %1 条；其中 %2 条上次未恢复的活动告警已随监控端重启自动关闭")
+                            .arg(total).arg(closedStale));
+            });
+    connect(m_alarmManager, &AlarmManager::alarmPersist, this, [this](const AlarmRecord &rec) {
+        m_storage->saveAlarm(rec);
+    });
+
     // ---- 存储线程：DBThread 里打开 SQLite；随后遥测经 Storage 合批入库 ----
     connect(m_storage, &Storage::opened, this, &MainWindow::onStorageOpened);
     connect(m_storage, &Storage::totalChanged, this, &MainWindow::onStorageTotal);
     connect(m_storage, &Storage::errorOccurred, this, &MainWindow::onStorageError);
+    connect(m_storage, &Storage::alarmsLoaded, m_alarmManager, &AlarmManager::loadHistory);
     m_storage->start(dbPath);
 
     refreshStatus();
@@ -259,15 +282,19 @@ void MainWindow::buildUi()
     connect(m_control, &DeviceControlPage::notice, this,
             [this](const QString &text) { logLine(QStringLiteral("[cmd] %1").arg(text)); });
 
+    // ---- 告警中心页（步骤8：本地规则 + 设备事件双通道）----
+    m_alarmPage = new AlarmCenterPage(m_alarmManager, this);
+
     // ---- 历史数据页（步骤6：SQLite 历史查询 + 导出 CSV）----
     m_history = new HistoryPage(m_storage, this);
     connect(m_history, &HistoryPage::exportFinished, this, &MainWindow::onExportFinished);
 
-    // ---- 顶部标签：实时监控 / 设备控制 / 历史数据（后续步骤的告警、日志页继续加 tab） ----
+    // ---- 顶部标签：实时监控 / 告警中心 / 设备控制 / 历史数据 ----
     m_tabs = new QTabWidget(this);
     m_tabs->setObjectName(QStringLiteral("mainTabs"));
     m_tabs->setDocumentMode(true);
     m_tabs->addTab(splitter, QStringLiteral("实时监控"));
+    m_alarmTab = m_tabs->addTab(m_alarmPage, QStringLiteral("告警中心"));
     m_tabs->addTab(m_control, QStringLiteral("设备控制"));
     m_tabs->addTab(m_history, QStringLiteral("历史数据"));
     setCentralWidget(m_tabs);
@@ -293,7 +320,14 @@ void MainWindow::buildUi()
         "  border-bottom: 2px solid #2563eb; }"
         "QTabWidget#mainTabs QTabBar::tab:hover:!selected { color: #111827; }"));
 
-    // 状态栏：右起依次是监听/帧统计，再左边是 SQLite 状态（开库结果出来前显示"初始化"）
+    // 状态栏：右起依次是监听/帧统计，再左边是 SQLite 状态（开库结果出来前显示"初始化"），最左是告警徽标
+    m_alarmLabel = new QLabel(QStringLiteral("告警 无活动"), this);
+    m_alarmLabel->setObjectName(QStringLiteral("alarmLabel"));
+    m_alarmLabel->setStyleSheet(QStringLiteral(
+        "color: #4b5563; background: #f3f4f6; border: 1px solid #d1d5db;"
+        " border-radius: 4px; padding: 2px 8px;"));
+    statusBar()->addPermanentWidget(m_alarmLabel);
+
     m_dbLabel = new QLabel(QStringLiteral("SQLite 初始化…"), this);
     m_dbLabel->setObjectName(QStringLiteral("dbLabel"));
     m_dbLabel->setStyleSheet(QStringLiteral(
@@ -368,6 +402,7 @@ void MainWindow::onDeviceOnline(const DeviceState &state)
     m_panel->setDeviceOnline(state.deviceId, true);
     m_control->upsertDevice(state);
     m_commands->setDeviceOnline(state.deviceId, true);
+    m_alarmManager->setDeviceOnline(state.deviceId, true);
 
     // 第一台设备上线后自动选中，监控面板随之显示这台设备
     if (firstRow && m_table->selectionModel() && !m_table->selectionModel()->hasSelection()) {
@@ -388,6 +423,7 @@ void MainWindow::onDeviceOffline(const QString &deviceId, const QString &reason)
     // 同步到控制页与命令管理器（在线状态变化 + 等待中的命令立即判失败）
     m_control->setDeviceOffline(deviceId, reason);
     m_commands->setDeviceOnline(deviceId, false);
+    m_alarmManager->setDeviceOnline(deviceId, false, reason);
 }
 
 void MainWindow::onDeviceUpdated(const DeviceState &state)
@@ -404,6 +440,8 @@ void MainWindow::onTelemetry(const TelemetryRecord &rec)
     m_storage->appendRecord(rec);
     logLine(QStringLiteral("[data] %1  seq=%2  %3")
                 .arg(rec.deviceId).arg(rec.seq).arg(formatPayload(rec.payload)));
+    // 本地规则评估（阈值 + 迟滞）：触发/恢复会再写 [alarm] 日志
+    m_alarmManager->evaluateTelemetry(rec);
 }
 
 void MainWindow::onSeqAnomaly(const QString &deviceId, const QString &kind, const QString &detail)
@@ -461,6 +499,7 @@ void MainWindow::onStorageOpened(bool ok, const QString &dbPath, const QString &
         m_history->setDevices(devices);
         m_history->setDbReady(true);
         m_history->refreshNow(); // 预加载一页，切过去即可看到历史数据
+        m_storage->requestAlarms(AlarmManager::kDefaultLoadLimit); // 载入告警历史（步骤8）
     } else {
         setWindowTitle(QStringLiteral("ESP32 多传感器监控终端 — Monitor · SQLite 失败"));
         m_dbLabel->setText(QStringLiteral("SQLite 失败"));
@@ -545,6 +584,17 @@ void MainWindow::onCommandFinished(const CommandRecord &rec)
     case CommandStatus::Pending:
         break;
     }
+
+    // set_threshold 收到 ack ok：把新阈值同步到本地规则（下一步遥测即按新阈值 + 迟滞判定）
+    if (rec.status == CommandStatus::Ok && rec.name == QLatin1String("set_threshold")) {
+        const QJsonValue tv = rec.params.value(QStringLiteral("temp_high"));
+        const QJsonValue hv = rec.params.value(QStringLiteral("humi_high"));
+        const QJsonValue cv = rec.params.value(QStringLiteral("co2_high"));
+        if (tv.isDouble() && hv.isDouble() && cv.isDouble()) {
+            m_alarmManager->applyThresholds(rec.deviceId, tv.toDouble(), hv.toDouble(),
+                                            cv.toDouble());
+        }
+    }
 }
 
 void MainWindow::onLateAck(const QString &cmdId, const QString &deviceId, bool ok, int code,
@@ -554,6 +604,87 @@ void MainWindow::onLateAck(const QString &cmdId, const QString &deviceId, bool o
                 .arg(cmdId, deviceId, ok ? QStringLiteral("ok") : QStringLiteral("error"))
                 .arg(code)
                 .arg(msg));
+}
+
+void MainWindow::onDeviceEvent(const DeviceEvent &ev)
+{
+    QString text = QStringLiteral("[event] %1 %2 state=%3 level=%4")
+                       .arg(ev.deviceId, ev.event, ev.state, ev.level);
+    if (!ev.metric.isEmpty())
+        text += QStringLiteral(" metric=%1").arg(ev.metric);
+    if (ev.hasValue)
+        text += QStringLiteral(" value=%1").arg(AlarmManager::formatValue(ev.metric, ev.value, true));
+    if (ev.hasThreshold)
+        text += QStringLiteral(" threshold=%1")
+                    .arg(AlarmManager::formatValue(ev.metric, ev.threshold, true));
+    if (!ev.message.isEmpty())
+        text += QStringLiteral(" · %1").arg(ev.message);
+    logLine(text);
+    m_alarmManager->ingestDeviceEvent(ev);
+}
+
+void MainWindow::onAlarmTriggered(const AlarmRecord &rec)
+{
+    QString text = QStringLiteral("[alarm] 触发 %1 %2 %3 · %4 · 来源 %5")
+                       .arg(rec.alarmId, rec.deviceId, rec.title,
+                            AlarmManager::severityText(rec.severity),
+                            AlarmManager::sourceText(rec.source));
+    if (rec.hasValue && rec.hasThreshold) {
+        text += QStringLiteral(" · 当前 %1 > 阈值 %2")
+                    .arg(AlarmManager::formatValue(rec.metric, rec.value, true),
+                         AlarmManager::formatValue(rec.metric, rec.threshold, true));
+    } else if (rec.hasValue) {
+        text += QStringLiteral(" · 当前 %1")
+                    .arg(AlarmManager::formatValue(rec.metric, rec.value, true));
+    }
+    if (!rec.message.isEmpty())
+        text += QStringLiteral(" · %1").arg(rec.message);
+    logLine(text);
+}
+
+void MainWindow::onAlarmAcknowledged(const AlarmRecord &rec)
+{
+    logLine(QStringLiteral("[alarm] 确认 %1 %2 %3（操作员已确认；活动告警继续跟踪，数值回落/设备 cleared 才恢复）")
+                .arg(rec.alarmId, rec.deviceId, rec.title));
+}
+
+void MainWindow::onAlarmRecovered(const AlarmRecord &rec)
+{
+    const qint64 duration = rec.endedMs > rec.startedMs ? rec.endedMs - rec.startedMs : 0;
+    QString text = QStringLiteral("[alarm] 恢复 %1 %2 %3 · 峰值 %4 · 持续 %5")
+                       .arg(rec.alarmId, rec.deviceId, rec.title,
+                            rec.hasValue ? AlarmManager::valueWithUnit(rec.metric, rec.peak)
+                                         : QStringLiteral("—"),
+                            AlarmManager::formatDuration(duration));
+    if (!rec.message.isEmpty())
+        text += QStringLiteral(" · %1").arg(rec.message);
+    logLine(text);
+}
+
+void MainWindow::onAlarmCountsChanged(int active, int unacked, int cleared)
+{
+    if (unacked > 0) {
+        m_alarmLabel->setText(QStringLiteral("告警 未确认 %1 · 活动 %2").arg(unacked).arg(active));
+        m_alarmLabel->setStyleSheet(QStringLiteral(
+            "color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5;"
+            " border-radius: 4px; padding: 2px 8px; font-weight: 600;"));
+    } else if (active > 0) {
+        m_alarmLabel->setText(QStringLiteral("告警 活动 %1（均已确认）").arg(active));
+        m_alarmLabel->setStyleSheet(QStringLiteral(
+            "color: #b45309; background: #fef3c7; border: 1px solid #fcd34d;"
+            " border-radius: 4px; padding: 2px 8px;"));
+    } else {
+        m_alarmLabel->setText(cleared > 0 ? QStringLiteral("告警 无活动 · 已恢复 %1").arg(cleared)
+                                          : QStringLiteral("告警 无活动"));
+        m_alarmLabel->setStyleSheet(QStringLiteral(
+            "color: #4b5563; background: #f3f4f6; border: 1px solid #d1d5db;"
+            " border-radius: 4px; padding: 2px 8px;"));
+    }
+    if (m_alarmTab >= 0 && m_tabs) {
+        m_tabs->setTabText(m_alarmTab, unacked > 0
+                                            ? QStringLiteral("告警中心 (%1)").arg(unacked)
+                                            : QStringLiteral("告警中心"));
+    }
 }
 
 void MainWindow::refreshStatus()
