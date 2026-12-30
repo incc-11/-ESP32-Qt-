@@ -17,6 +17,8 @@ Storage::Storage(QObject *parent)
 {
     qRegisterMetaType<TelemetryRow>("TelemetryRow");
     qRegisterMetaType<QVector<TelemetryRow>>("QVector<TelemetryRow>");
+    qRegisterMetaType<AlarmRecord>("AlarmRecord");
+    qRegisterMetaType<QVector<AlarmRecord>>("QVector<AlarmRecord>");
 }
 
 Storage::~Storage()
@@ -61,6 +63,7 @@ void Storage::start(const QString &dbPath)
             });
     connect(m_worker, &StorageWorker::devicesChanged, this, &Storage::devicesChanged);
     connect(m_worker, &StorageWorker::historyReady, this, &Storage::historyReady);
+    connect(m_worker, &StorageWorker::alarmsLoaded, this, &Storage::alarmsLoaded);
     connect(m_worker, &StorageWorker::failed, this,
             [this](const QString &context, const QString &error) {
                 const QString msg = QStringLiteral("%1 失败：%2").arg(context, error);
@@ -151,6 +154,27 @@ quint64 Storage::queryHistory(const QString &deviceId, qint64 fromMs, qint64 toM
         w->queryHistory(deviceId, fromMs, toMs, limit, requestId);
     }, Qt::QueuedConnection);
     return requestId;
+}
+
+void Storage::saveAlarm(const AlarmRecord &rec)
+{
+    if (!m_ready || !m_worker || !m_thread || !m_thread->isRunning() || m_shutdown)
+        return;
+    StorageWorker *w = m_worker;
+    QMetaObject::invokeMethod(w, [w, rec] { w->saveAlarm(rec); }, Qt::QueuedConnection);
+}
+
+void Storage::requestAlarms(int limit)
+{
+    if (!m_ready || !m_worker || !m_thread || !m_thread->isRunning() || m_shutdown) {
+        // 数据库不可用：异步回空结果，告警中心仍可查看本会话内存中的告警
+        QMetaObject::invokeMethod(this, [this] {
+            emit alarmsLoaded(QVector<AlarmRecord>());
+        }, Qt::QueuedConnection);
+        return;
+    }
+    StorageWorker *w = m_worker;
+    QMetaObject::invokeMethod(w, [w, limit] { w->loadAlarms(limit); }, Qt::QueuedConnection);
 }
 
 void Storage::shutdown()

@@ -31,6 +31,10 @@ public slots:
     // 按设备（空=全部）+ 接收时间闭区间 [fromMs, toMs] 查历史，最新在前，最多 limit 条
     void queryHistory(const QString &deviceId, qint64 fromMs, qint64 toMs,
                       int limit, quint64 requestId);
+    // 告警：按 alarm_id 覆盖写入（INSERT OR REPLACE），最新状态即最终状态
+    void saveAlarm(const AlarmRecord &rec);
+    // 启动时载入最近 limit 条告警历史（最新在前），通过 alarmsLoaded 返回
+    void loadAlarms(int limit);
     // 关库并移除连接（退出前由主线程 BlockingQueuedConnection 调用）
     void shutdown();
 
@@ -41,6 +45,7 @@ signals:
     void devicesChanged(const QStringList &devices);
     void historyReady(quint64 requestId, const QVector<TelemetryRow> &rows,
                       qint64 matched, bool truncated);
+    void alarmsLoaded(const QVector<AlarmRecord> &rows);
     void failed(const QString &context, const QString &error);
 
 private:

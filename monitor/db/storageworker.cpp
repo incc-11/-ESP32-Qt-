@@ -34,6 +34,8 @@ StorageWorker::StorageWorker(QObject *parent)
 {
     qRegisterMetaType<TelemetryRow>("TelemetryRow");
     qRegisterMetaType<QVector<TelemetryRow>>("QVector<TelemetryRow>");
+    qRegisterMetaType<AlarmRecord>("AlarmRecord");
+    qRegisterMetaType<QVector<AlarmRecord>>("QVector<AlarmRecord>");
 }
 
 StorageWorker::~StorageWorker()
@@ -94,7 +96,41 @@ bool StorageWorker::ensureSchema()
                                    "ON telemetry(recv_ms)"),
                     QStringLiteral("建索引 idx_telemetry_recv")))
         return false;
-    if (!execSimple(QStringLiteral("PRAGMA user_version=1"), QStringLiteral("写 user_version")))
+
+    // 告警历史（步骤8）：alarm_id 主键，状态变更直接覆盖整行；value/threshold 可为 NULL（事件类告警没有数值）
+    const QString createAlarms = QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS alarms ("
+        "  alarm_id      TEXT PRIMARY KEY,"
+        "  device_id     TEXT NOT NULL,"
+        "  metric        TEXT NOT NULL,"
+        "  title         TEXT NOT NULL,"
+        "  source        TEXT NOT NULL,"
+        "  severity      INTEGER NOT NULL,"
+        "  state         INTEGER NOT NULL,"
+        "  value         REAL,"
+        "  peak          REAL,"
+        "  threshold     REAL,"
+        "  has_value     INTEGER NOT NULL DEFAULT 0,"
+        "  has_threshold INTEGER NOT NULL DEFAULT 0,"
+        "  started_ms    INTEGER NOT NULL,"
+        "  updated_ms    INTEGER NOT NULL DEFAULT 0,"
+        "  acked_ms      INTEGER NOT NULL DEFAULT 0,"
+        "  ended_ms      INTEGER NOT NULL DEFAULT 0,"
+        "  samples       INTEGER NOT NULL DEFAULT 0,"
+        "  message       TEXT NOT NULL DEFAULT ''"
+        ")");
+    if (!execSimple(createAlarms, QStringLiteral("建表 alarms")))
+        return false;
+    if (!execSimple(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_alarms_started "
+                                   "ON alarms(started_ms DESC)"),
+                    QStringLiteral("建索引 idx_alarms_started")))
+        return false;
+    if (!execSimple(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_alarms_device "
+                                   "ON alarms(device_id, started_ms DESC)"),
+                    QStringLiteral("建索引 idx_alarms_device")))
+        return false;
+    // user_version: 1 = telemetry 表；2 = 增加 alarms 表（老库打开时自动建表并升级版本号）
+    if (!execSimple(QStringLiteral("PRAGMA user_version=2"), QStringLiteral("写 user_version")))
         return false;
     return true;
 }
@@ -322,6 +358,100 @@ void StorageWorker::queryHistory(const QString &deviceId, qint64 fromMs, qint64 
 
     const bool truncated = (matched > rows.size());
     emit historyReady(requestId, rows, matched, truncated);
+}
+
+void StorageWorker::saveAlarm(const AlarmRecord &rec)
+{
+    if (!m_open || rec.alarmId.isEmpty())
+        return;
+
+    QSqlQuery q(m_db);
+    if (!q.prepare(QStringLiteral(
+            "INSERT OR REPLACE INTO alarms(alarm_id, device_id, metric, title, source, severity, "
+            "state, value, peak, threshold, has_value, has_threshold, started_ms, updated_ms, "
+            "acked_ms, ended_ms, samples, message) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"))) {
+        emit failed(QStringLiteral("保存告警"), QStringLiteral("准备 INSERT 失败：%1")
+                                                   .arg(q.lastError().text()));
+        return;
+    }
+    q.bindValue(0, rec.alarmId);
+    q.bindValue(1, rec.deviceId);
+    q.bindValue(2, rec.metric);
+    q.bindValue(3, rec.title);
+    q.bindValue(4, rec.source);
+    q.bindValue(5, static_cast<int>(rec.severity));
+    q.bindValue(6, static_cast<int>(rec.state));
+    q.bindValue(7, rec.hasValue ? QVariant(rec.value) : QVariant(QVariant::Double));
+    q.bindValue(8, rec.peak);
+    q.bindValue(9, rec.hasThreshold ? QVariant(rec.threshold) : QVariant(QVariant::Double));
+    q.bindValue(10, rec.hasValue ? 1 : 0);
+    q.bindValue(11, rec.hasThreshold ? 1 : 0);
+    q.bindValue(12, rec.startedMs);
+    q.bindValue(13, rec.updatedMs);
+    q.bindValue(14, rec.ackedMs);
+    q.bindValue(15, rec.endedMs);
+    q.bindValue(16, rec.samples);
+    q.bindValue(17, rec.message);
+    if (!q.exec()) {
+        emit failed(QStringLiteral("保存告警"), QStringLiteral("%1 写入失败：%2")
+                                                   .arg(rec.alarmId, q.lastError().text()));
+    }
+}
+
+void StorageWorker::loadAlarms(int limit)
+{
+    QVector<AlarmRecord> rows;
+    if (!m_open) {
+        emit alarmsLoaded(rows);
+        return;
+    }
+    if (limit <= 0)
+        limit = 2000;
+
+    QSqlQuery q(m_db);
+    q.setForwardOnly(true);
+    if (!q.prepare(QStringLiteral(
+            "SELECT alarm_id, device_id, metric, title, source, severity, state, value, peak, "
+            "threshold, has_value, has_threshold, started_ms, updated_ms, acked_ms, ended_ms, "
+            "samples, message FROM alarms ORDER BY started_ms DESC, alarm_id DESC LIMIT ?"))) {
+        emit failed(QStringLiteral("载入告警"), q.lastError().text());
+        emit alarmsLoaded(rows);
+        return;
+    }
+    q.addBindValue(limit);
+    if (!q.exec()) {
+        emit failed(QStringLiteral("载入告警"), q.lastError().text());
+        emit alarmsLoaded(rows);
+        return;
+    }
+    while (q.next()) {
+        AlarmRecord r;
+        r.alarmId = q.value(0).toString();
+        r.deviceId = q.value(1).toString();
+        r.metric = q.value(2).toString();
+        r.title = q.value(3).toString();
+        r.source = q.value(4).toString();
+        r.severity = (q.value(5).toInt() == static_cast<int>(AlarmSeverity::Critical))
+                         ? AlarmSeverity::Critical
+                         : AlarmSeverity::Warning;
+        const int st = q.value(6).toInt();
+        r.state = (st == static_cast<int>(AlarmState::Acknowledged)) ? AlarmState::Acknowledged
+                  : (st == static_cast<int>(AlarmState::Cleared))    ? AlarmState::Cleared
+                                                                     : AlarmState::Active;
+        r.hasValue = (q.value(10).toInt() != 0);
+        r.hasThreshold = (q.value(11).toInt() != 0);
+        r.value = q.value(7).toDouble();
+        r.peak = q.value(8).toDouble();
+        r.threshold = q.value(9).toDouble();
+        r.startedMs = q.value(12).toLongLong();
+        r.updatedMs = q.value(13).toLongLong();
+        r.ackedMs = q.value(14).toLongLong();
+        r.endedMs = q.value(15).toLongLong();
+        r.samples = q.value(16).toInt();
+        r.message = q.value(17).toString();
+        rows.append(r);
+    }
+    emit alarmsLoaded(rows);
 }
 
 void StorageWorker::shutdown()

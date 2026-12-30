@@ -37,6 +37,11 @@ public:
     quint64 queryHistory(const QString &deviceId, qint64 fromMs, qint64 toMs,
                          int limit = kDefaultLimit);
 
+    // 告警历史（步骤8）：按 alarm_id 覆盖保存；数据库未就绪时静默忽略（告警仍保留在内存）
+    void saveAlarm(const AlarmRecord &rec);
+    // 启动时载入最近 limit 条告警历史，结果通过 alarmsLoaded 返回
+    void requestAlarms(int limit = 2000);
+
     // 冲刷缓冲 -> 关库 -> 退出并回收 DBThread（幂等，析构时也会调用）
     void shutdown();
 
@@ -59,6 +64,7 @@ signals:
     void devicesChanged(const QStringList &devices);
     void historyReady(quint64 requestId, const QVector<TelemetryRow> &rows,
                       qint64 matched, bool truncated);
+    void alarmsLoaded(const QVector<AlarmRecord> &rows);
     // 已格式化的错误文本，界面直接写日志即可
     void errorOccurred(const QString &message);
 
