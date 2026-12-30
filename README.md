@@ -16,7 +16,7 @@
 | 5 | 实时数值卡片 + Qt Charts 曲线（时间窗 / 暂停 / 跟随选中设备） | ✅ 已完成 |
 | 6 | SQLite 入库（DBThread 批量事务）+ 历史查询 + 导出 CSV | ✅ 已完成 |
 | 7 | 设备控制页：下发采样周期/阈值 + ACK 配对 + 3 s 超时 + 重试 | ✅ 已完成 |
-| 8 | 告警规则与告警中心 | 待做 |
+| 8 | 告警规则与告警中心（迟滞 / 双通道去重 / 确认 / SQLite 告警历史） | ✅ 已完成 |
 | 9 | 通信日志页 + 通信质量统计 | 待做 |
 | 10 | Release 打包、README、测试证据、报告与演示视频 | 待做 |
 
@@ -29,30 +29,33 @@ common/                   设备端与 Qt 端共用代码
   linebuffer.h            字节流 → 行的分帧缓冲（半包/超长/溢出规则），Monitor 与 Simulator 共用
   common.pri              被 Monitor.pro / Simulator.pro include
 docs/protocol.md          协议字段、示例、会话与序号约定、入库字段映射、命令下发与应答约定
-docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线、步骤6 历史查询、步骤7 命令下发）
+docs/screenshots/         各步骤验收截图（步骤3 设备表、步骤4 联调、步骤5 曲线、步骤6 历史查询、步骤7 命令下发、步骤8 告警与告警中心）
 monitor/                  Qt 监控终端
   Monitor.pro
   main.cpp                命令行参数解析（[端口] [--db 数据库文件]）
-  mainwindow.h / .cpp     主窗口：QTabWidget（实时监控 / 设备控制 / 历史数据）+ 状态栏 SQLite 状态
-  core/types.h            DeviceState / TelemetryRecord / TelemetryRow / CommandRecord
+  mainwindow.h / .cpp     主窗口：QTabWidget（实时监控 / 告警中心 / 设备控制 / 历史数据）+ 状态栏 SQLite 状态 + 告警徽标
+  core/types.h            DeviceState / TelemetryRecord / TelemetryRow / CommandRecord / DeviceEvent / AlarmRecord（含级别与状态枚举）
   core/deviceregistry.h/.cpp  设备注册表：在线状态、lastSeen、心跳超时、seq 连续性、deviceUpdated 节流刷新
   core/telemetrystore.h/.cpp  遥测历史缓冲：按设备存定长采样（1200 点）+ 指标元信息（名称/单位/颜色/小数位）
   core/commandmanager.h/.cpp  命令管理器：命令规格与校验、cmd_id 分配、ack 配对、3 s 超时、重发、设备离线即失败
-  core/storage.h/.cpp     存储门面（主线程）：500 ms 合批缓冲、DBThread 管理、查询请求号、退出冲刷
-  db/storageworker.h/.cpp 存储线程对象（DBThread）：独占 QSqlDatabase、建表建索引、批量事务 INSERT、历史 SELECT
+  core/alarmmanager.h/.cpp    告警管理器：本地规则（阈值+迟滞+严重余量）、设备事件通道、双通道去重、确认、重启清理
+  core/storage.h/.cpp     存储门面（主线程）：500 ms 合批缓冲、DBThread 管理、查询请求号、告警落库/载入、退出冲刷
+  db/storageworker.h/.cpp 存储线程对象（DBThread）：独占 QSqlDatabase、建表建索引（telemetry + alarms）、批量事务 INSERT、历史 SELECT、告警 INSERT OR REPLACE / SELECT
   net/devicesession.h/.cpp    一条连接：按 '\n' 分帧（半包/粘包/超长保护）+ sendLine 写帧
   net/deviceserver.h/.cpp     QTcpServer + 解析分发 + 转发注册表事件 + sendCommand / ackReceived
   model/devicetablemodel.h/.cpp  设备表模型（QAbstractTableModel）：7+1 列、状态灯、排序键、离线原因
   model/historytablemodel.h/.cpp 历史表模型（QAbstractTableModel）：8 列只读、缺失指标显示 —、悬停看 payload
   model/commandlogmodel.h/.cpp   命令记录表模型（QAbstractTableModel）：7 列、等待/成功/失败/超时/未发送着色
+  model/alarmtablemodel.h/.cpp   告警表模型（13 列，状态/级别着色、ToolTip）+ AlarmFilterProxyModel（视图/设备/级别筛选）
   ui/telemetrypanel.h/.cpp    实时监控面板：4 张数值卡片 + 4 张 QChart 曲线、时间窗、暂停、200 ms 刷新
   ui/historypage.h/.cpp       历史数据页：设备/时间筛选（预设 + 起止时间）、防抖查询、导出 CSV（UTF-8 BOM）
   ui/devicecontrolpage.h/.cpp 设备控制页：目标设备跟随设备表、下发采样周期/阈值、最近命令结果、“重试上次”、命令记录表
+  ui/alarmcenterpage.h/.cpp   告警中心页：活动/未确认/已恢复计数、视图/设备/级别筛选、确认选中/全部确认、生效阈值卡片
 simulator/                设备模拟器（独立子工程，产出 bin/Simulator.exe）
   Simulator.pro
   main.cpp                命令行参数解析（--host/--port/--nodes/--period/--start）
-  nodesim.h / .cpp        单个虚拟节点：连接/重连、数据生成、故障注入、cmd→ack（周期/阈值/忽略下次 cmd）
-  simwindow.h / .cpp      模拟器窗口：连接参数、节点表、故障注入按钮、日志
+  nodesim.h / .cpp        单个虚拟节点：连接/重连、数据生成、故障注入、cmd→ack（周期/阈值/忽略下次 cmd）、阈值/传感器事件上报
+  simwindow.h / .cpp      模拟器窗口：连接参数、节点表、故障注入按钮（含「传感器故障」开关）、日志
 scripts/                  验证脚本（不依赖模拟器 GUI）
   send_test.py            步骤1：发原始行
   session_test.py         步骤2：注册/遥测/序号异常/心跳超时
@@ -61,6 +64,8 @@ scripts/                  验证脚本（不依赖模拟器 GUI）
   db_check.py             步骤6：检查 SQLite 库（总行数/设备/seq 连续性/NULL 指标/末行样例，支持 --json）
   fake_device.py          步骤7：假设备群（t-ok / t-silent / t-range / t-late），验证 ack 配对/失败/超时/过期 ack
   sim_cmd_check.py        步骤7：假监控端直接给模拟器下发 5 条命令，验证设备侧 code=0/1/2 与周期切换
+  fake_alarm_device.py    步骤8：固定温度序列的假设备 hys-01，验证迟滞/峰值/设备事件/去重
+  alarm_check.py          步骤8：读取 SQLite alarms 表（状态/级别/峰值/阈值/时间/采样数），支持 --json
 bin/                      可执行文件输出目录（已 gitignore）；运行时数据库在 bin/data/monitor.db
 ```
 
@@ -76,18 +81,23 @@ MainWindow  <── queued signals ──  DeviceServer
  ├─ DeviceTableModel / QSortFilterProxyModel         ↑ 解析后的 TelemetryRecord / 事件 / ackReceived
  ├─ CommandManager (cmd_id 登记 / ack 配对 / 3 s 超时 / 重发)
  │    └─ DeviceControlPage ── CommandLogModel
+ ├─ AlarmManager (本地规则 + 设备事件双通道 / 去重 / 确认 / 重启清理)
+ │    └─ AlarmCenterPage ── AlarmTableModel (+ AlarmFilterProxyModel)
  ├─ HistoryPage ── HistoryTableModel           DBThread（QThread）
  └─ QPlainTextEdit (通信日志)                  StorageWorker（独占 QSqlDatabase "monitor_storage"）
                                                  ├─ INSERT 批量事务（10 Hz×N 台设备合并写入）
-                                                 └─ SELECT 历史查询（COUNT + LIMIT 分页）
+                                                 ├─ SELECT 历史查询（COUNT + LIMIT 分页）
+                                                 ├─ 告警 INSERT OR REPLACE（触发 / 确认 / 恢复 / 重启清理）
+                                                 └─ SELECT alarms（启动载入最近 2000 条）
                                                        ↓
                                                   SQLite 文件 <exe目录>/data/monitor.db（WAL）
 ```
 
 - 网络线程里只做"收字节 → 分帧 → 解析 → 更新状态 → 发信号/写帧"，不碰任何控件；
 - **命令通道**：`CommandManager` 在主线程负责校验、`cmd_id` 分配、3 s 超时与重试；`sendRequested` 经队列连接转到 NetThread 调用 `DeviceServer::sendCommand()` → `DeviceSession::sendLine()` 写 socket；设备 `ack` 由 `DeviceServer::ackReceived` 排队回主线程，再按 `cmd_id + device_id` 配对；不匹配/已过期的 ack 只走 `lateAck` 写日志；
+- **告警**：`AlarmManager` 在主线程，遥测经 `TelemetryStore` 后同步评估本地规则，`DeviceServer::eventReceived` 排队回主线程进设备事件通道；`alarmPersist` → `Storage::saveAlarm()` → 队列连接写 DBThread；开库成功后 `Storage::requestAlarms()` 取回历史，`alarmsLoaded` 排队回主线程交给 `AlarmManager::loadHistory()`；
 - **数据库连接只在 DBThread 里创建和使用**：`QSqlDatabase::addDatabase("QSQLITE", "monitor_storage")` 在 `StorageWorker::open()`（跑在 DBThread）中调用，主线程从不碰 `QSqlDatabase`；跨线程只传结构体与请求号；
-- 跨线程的结构体（`DeviceState`、`TelemetryRecord`、`TelemetryRow`、`QVector<TelemetryRow>`）在 `DeviceRegistry`/`DeviceServer`/`Storage`/`StorageWorker` 构造时用 `qRegisterMetaType` 注册；
+- 跨线程的结构体（`DeviceState`、`TelemetryRecord`、`TelemetryRow`、`QVector<TelemetryRow>`、`DeviceEvent`、`AlarmRecord`、`QVector<AlarmRecord>`）在构造时用 `qRegisterMetaType` 注册；
 - 退出顺序：`MainWindow` 先用 `BlockingQueuedConnection` 调 `DeviceServer::shutdown()` 并回收 NetThread（不再有新遥测），再调 `Storage::shutdown()` 把缓冲剩余数据阻塞写库、在 DBThread 内关库并 `removeDatabase`，最后 `quit()/wait()` 回收 DBThread。
 
 ## 构建环境
@@ -151,7 +161,14 @@ mingw32-make SHELL=cmd.exe -j4
 - `set_threshold {temp_high, humi_high, co2_high}`：温度 0~80 ℃、湿度 20~100 %、CO₂ 400~5000 ppm 合法 → `ack ok, msg="temp_high=… humi_high=… co2_high=…"` 并保存阈值（供步骤8 生成 `event`）；缺字段/越界 → `error, code=2`；
 - 其它命令名 → `error, code=1, msg=未知命令：…`。
 
-**故障注入**（按钮作用于表格中选中的节点；前六项作用于下一次上报/心跳，最后一项作用于下一次收到的 `cmd`）：
+**设备侧事件上报（步骤8）**：每次遥测发完后，模拟器用同一套阈值与回差评估 temp/humi/co2，越限时主动发 `event`（先发 `telemetry` 再发 `event`）：
+
+- 越过上限且该指标当前未处于事件活动态 → `event:"threshold", state:"active", metric, value, threshold, level`；`level` 按 `value ≥ 上限 + 严重余量` 取 `critical`，余量与监控端一致（温度 3.0 ℃ / 湿度 8.0 % / CO₂ 300 ppm）；
+- 回落到 `≤ 上限 − 回差` → 发 `state:"cleared"`（回差与监控端一致：0.5 ℃ / 2.0 % / 50 ppm）；
+- 先遥测后事件，所以监控端总是先由本地规则建单，紧随其后的设备 `active` 事件命中双通道去重；`cleared` 只恢复设备通道自己建的告警，不会误关本地规则告警；
+- `event.seq` 单独计数（从 1 起），重连后归零，三个指标的 active 标志同时复位；修改阈值（`set_threshold` ack ok）后即按新阈值判断。
+
+**故障注入**（按钮作用于表格中选中的节点；「传感器故障」是可勾选开关，立即上报；其余作用于下一次上报/心跳/收到的 `cmd`）：
 
 | 按钮 | 设备端行为 | 监控端应有反应 |
 |---|---|---|
@@ -162,6 +179,7 @@ mingw32-make SHELL=cmd.exe -j4
 | 暂停遥测 | 停发 `telemetry`（心跳照发） | 仍在线，数值不再更新 |
 | 暂停心跳 | 停发 `heartbeat` | 12 s 后 `[offline] 心跳超时…`，恢复后自动 `[online]` |
 | 忽略下次 cmd | 收到下一条 `cmd` 时不执行也不回 `ack` | 3 s 后 `[cmd] 超时指令…`，可点「重试上次」 |
+| 传感器故障 | 勾选：立即发 `event sensor_fault active critical`；取消勾选：发 `cleared`（未连接时拒绝并回弹按钮） | `[alarm] 触发 … 传感器故障 · 严重 · 来源 设备上报`；取消后 `[alarm] 恢复 …` |
 
 ### 步骤4 验证（保留）
 
@@ -175,6 +193,130 @@ mingw32-make SHELL=cmd.exe -j4
 3. 不经过 Monitor 验证 `cmd`：`python scripts/fake_monitor.py 16`（先用 `taskkill /IM Monitor.exe` 停掉监控端，模拟器会每 3 s 重试接入）。实测：`ack c-test-1 ok 0 sample_period_ms=500`、`ack c-test-2 error 1 未知命令：no_such_cmd`，且 sim-01 的遥测间隔从 `1.0 s` 变为 `0.5 s`。
 
 界面截图：`docs/screenshots/step4_simulator.png`、`docs/screenshots/step4_monitor_with_simulator.png`。
+
+## 告警规则与告警中心（步骤8）
+
+### 界面布局（当前）
+
+顶部 `QTabWidget` 增加第二个页签 `告警中心`，顺序为 `实时监控 / 告警中心 / 设备控制 / 历史数据`；未确认告警 > 0 时页签文字变 `告警中心 (N)`，状态栏最左新增告警徽标（未确认红底 `告警 未确认 N · 活动 M`、全部已确认琥珀 `告警 活动 M（均已确认）`、无活动灰底 `告警 无活动 · 已恢复 K`）。
+
+```
+┌─ 实时监控 ┬ 告警中心 (1) ┬ 设备控制 ┬ 历史数据 ───────────────────────────────────────────┐
+│ 告警中心  本地规则（阈值 + 迟滞）与设备上报 event 双通道 · 确认只标记“已确认”，数值回落或设备 cleared 才恢复    [活动 1][未确认 1][已恢复 3] 累计 4 条│
+│ 视图 [活动告警（含已确认）▾]  设备 [全部设备▾]  级别 [全部级别▾]                                   [确认选中] [全部确认]│
+│ ┌ 当前生效阈值  未选择具体设备（默认规则）：温度 > 35.0 ℃ · 湿度 > 80.0 % · CO₂ > 1000 ppm ｜ 回差 0.5 ℃ / 2.0 % / 50 ppm（回落到 上限−回差 以下才恢复）│
+│ └ 由“设备控制”页 set_threshold 下发，设备 ack 成功后同步 ───────────────────────────────────┘│
+│ ┌──────┬────────┬────────┬────────────┬──────┬────────┬────────┬────────┬────────┬──────┬──────┬────────┐│
+│ │ 状态  │ 开始    │ 设备    │ 告警        │ 级别  │ 当前值  │ 峰值    │ 阈值    │ 持续    │ 确认  │ 恢复  │ 来源    ││
+│ │ 活动  │ 20:55:13│ sim-02 │ 温度超限    │ 警告  │ 36.8 ℃ │ 37.2 ℃ │ 35.0 ℃ │ 27.1 s │ —    │ —    │ 规则判定││
+│ │ 已确认│ 20:55:13│ sim-02 │ 温度超限    │ 警告  │ 36.4 ℃ │ 37.2 ℃ │ 35.0 ℃ │ 36.1 s │20:55:49│ —   │ 规则判定││
+│ │ 已恢复│ 20:54:08│ hys-01 │ 湿度超限    │ 警告  │ 50.0 % │ 81.5 % │ 80.0 % │ 1.2 s  │ —    │20:54:09│ 设备上报││
+│ └──────┴────────┴────────┴────────────┴──────┴────────┴────────┴────────┴────────┴──────┴──────┴────────┘│
+└──────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **12 列**（`AlarmTableModel`）：`状态 / 开始 / 设备 / 告警 / 级别 / 当前值 / 峰值 / 阈值 / 持续 / 确认 / 恢复 / 来源`；`告警` 列 Stretch，其余定宽；状态列着色（活动红 `#b91c1c`、已确认琥珀 `#b45309`、已恢复灰 `#6b7280`），级别列 `严重` 红字、`警告` 正文色；活动行的 `持续` 由模型每 500 ms 按"当前时刻 − 开始"刷新；悬停 ToolTip 含编号、设备、级别、状态、来源、开始/确认/恢复时刻、阈值、峰值、采样数、说明；
+- **三个胶囊**：`活动 N`（红）/ `未确认 N`（琥珀）/ `已恢复 N`（灰），右侧 `累计 N 条`；与状态栏徽标、页签计数同一数据源（`AlarmManager::countsChanged`）；
+- **三组筛选**（`AlarmFilterProxyModel`）：视图 `活动告警（含已确认）/ 仅未确认 / 已恢复 / 全部`；设备（`全部设备` + 见过的设备清单）；级别 `全部级别 / 严重 / 警告`；三者与关系；
+- **确认**：`确认选中` 仅当选中行状态为「活动」时可点；`全部确认` 仅当未确认数 > 0 时可点；确认后行原位刷新为「已确认」并写确认时刻，**活动状态不变**（仍计入活动数，不再计入未确认数）；
+- **当前生效阈值卡片**：未选具体设备时显示默认规则 35.0 ℃ / 80.0 % / 1000 ppm；选中某设备行时显示该设备当前阈值（含设备控制页下发后同步过来的值）；右侧提示回差与来源；
+- **空表**：活动视图下没有告警时表格为空（不占位假行），状态栏显示 `告警 无活动`。
+
+### 规则常量与迟滞判定（`AlarmManager` 静态函数，界面 / 日志 / 文档同源）
+
+| 指标 | 默认上限 | 触发条件 | 恢复条件（迟滞） | 回差 | 严重余量（≥ 上限 + 余量 → 严重） |
+|---|---|---|---|---|---|
+| 温度 `temp` | 35.0 ℃ | `value > 35.0` | `value ≤ 34.5` | 0.5 ℃ | 3.0 ℃（≥ 38.0 严重） |
+| 湿度 `humi` | 80.0 % | `value > 80.0` | `value ≤ 78.0` | 2.0 % | 8.0 %（≥ 88.0 严重） |
+| CO₂ `co2` | 1000 ppm | `value > 1000` | `value ≤ 950` | 50 ppm | 300 ppm（≥ 1300 严重） |
+
+- **为什么要迟滞**：温度在 35.0 附近抖动时，若"低于上限即恢复"，34.9 / 35.1 交替会反复建单、刷日志；带回差后必须跌到 `上限 − 回差`（34.5）以下才恢复，`(34.5, 35.0]` 这一带是保持区；
+- **严重级别只升不降**：活动期间某帧 `value ≥ 上限 + 余量` 即升为 `Critical`，之后回落不降级（避免在 38.0 附近反复变色）；恢复后再次越限会重新判定级别；
+- **只评估 temp / humi / co2**：光照没有阈值；payload 里缺失或非数值的指标跳过（与入库 NULL 语义一致）；
+- **阈值来源**：默认 35.0 / 80.0 / 1000；设备控制页对某设备 `set_threshold` 收到 `ack ok` 后调用 `applyThresholds()` 覆盖该设备的本地规则阈值并写日志 `[alarm] 本地规则阈值更新 …`（下一帧遥测即按新阈值 + 同一回差判定）；阈值只保存在内存，**监控端重启后回到默认值**（设备侧阈值也随模拟器重启回到默认）；未下发过阈值的设备始终用默认规则；
+- **id 与容量**：编号 `alm-0001` 递增，启动载入历史后按库内最大编号继续；内存与界面最多 2000 条（最新在前），超出从末尾裁剪，若裁到活动告警会同步清掉活动键（之后若再越限按新告警处理）。
+
+### 双通道与去重
+
+| 通道 | 活动键 `m_activeKeys` | 来源 | 触发 | 恢复 |
+|---|---|---|---|---|
+| 本地规则 | `rule\|设备\|指标` | `rule`（规则判定） | 遥测 `value > 上限` | 遥测 `value ≤ 上限 − 回差` |
+| 设备阈值事件 | `dev\|设备\|指标` | `device`（设备上报） | `event event=threshold state=active`（仅当本地规则未建单） | `event event=threshold state=cleared`（只恢复本通道建的告警） |
+| 设备通用事件 | `evt\|设备\|事件名` | `device` | `event event=sensor_fault 等 state=active`（标题：`sensor_fault → 传感器故障`，其它事件用事件名） | 同事件 `state=cleared` |
+
+- **去重**：设备侧 `event` 在本设备同指标的规则告警仍活动时到达 → 不建新单，只写 `[alarm] 设备 sim-02 上报 温度 越限与本地规则一致（沿用规则告警，不重复建单）`；因为先遥测后事件，规则告警一定先建单；
+- **不误关**：设备 `cleared` 只查找 `dev|` 键，**不会**关闭 `rule|` 建的告警；规则告警只按迟滞自行恢复（若设备阈值被改小/改大，以监控端规则阈值为准）；
+- **设备侧独立阈值告警**：本地规则无该指标告警（如规则已恢复或阈值不同）而设备上报 `threshold active` → 独立建单（来源=设备上报），等设备 `cleared` 恢复；
+- **通用事件**：`sensor_fault` 等非阈值事件各自独立建单，重复 `active` 只刷新当前值/说明/采样数，不重复建单；`cleared` 恢复对应告警，若当前没有对应活动告警则只写日志 `[alarm] 设备 X 上报事件 … 已恢复，但当前没有对应的活动告警`；
+- **离线不删单**：设备离线时活动告警保持跟踪，写 `[alarm] 设备 X 离线（原因），仍有 N 条活动告警保持跟踪（重新上线后按阈值/事件恢复）`；重新上线后由后续遥测/事件恢复；
+- 说明：`alarm_id` 全局唯一；同一设备同一指标同一时刻最多一条活动告警（规则与设备阈值各最多一条，且规则优先）。
+
+### 生命周期与落库
+
+```
+          遥测越限 / 设备 active 事件                   人工确认（选中行→确认选中 / 全部确认）
+   (无) ───────────────────────────────► Active ──────────────────────────────► Acknowledged
+                                            │  ▲                                     │
+                        遥测 ≤ 上限−回差 /   │  │ 活动期间持续刷新：当前值 / 峰值 /        │ 数值回落 或 设备 cleared
+                        设备 cleared 事件    │  │ 阈值 / 级别（只升不降）/ 采样数 / 持续      │ （确认不阻止恢复）
+                                            ▼  │                                     ▼
+                                         Cleared ◄────────────────────────────────┘
+                                            ▲
+               监控端重启时：上次遗留的 Active / Acknowledged 一律置为 Cleared
+               （恢复时间 = 启动时刻，说明追加“（监控端重启，自动关闭）”）
+```
+
+- 状态枚举 `AlarmState{Active, Acknowledged, Cleared}`，级别 `AlarmSeverity{Warning, Critical}`，来源字符串 `rule` / `device`；
+- `AlarmRecord` 字段：`alarmId / deviceId / metric / title / source / severity / state / value / peak / threshold / hasValue / hasThreshold / startedMs / updatedMs / ackedMs / endedMs / samples / message`；
+- **持久化时机**：触发、确认（含全部确认）、恢复、重启清理都会发 `alarmPersist` → `Storage::saveAlarm()` → DBThread 里 `INSERT OR REPLACE INTO alarms(...)` 覆盖整行（`alarm_id` 主键）；`value` / `threshold` 无值（事件类告警）绑 NULL，并用 `has_value` / `has_threshold` 标记；
+- **启动载入**：`StorageWorker::open()` 建表（若不存在）并 `PRAGMA user_version=2`；开库成功后 `Storage::requestAlarms(2000)` → `SELECT … FROM alarms ORDER BY started_ms DESC, alarm_id DESC LIMIT ?` → `alarmsLoaded` → `AlarmManager::loadHistory()`：与本次会话已产生的告警按编号去重合并，按开始时间倒序，续编最大 `alm-N`，并把上次遗留的非 Cleared 告警置为 `Cleared` 后回写库，日志 `[alarm] 历史告警：共 N 条；其中 K 条上次未恢复的活动告警已随监控端重启自动关闭`；
+- 告警只写 `alarms` 表，不写 `telemetry` 表；数据库不可用（`SQLite 不可用`）时告警仍在内存与界面工作，只是不落库。
+
+### 步骤8 验证（当前）
+
+```bash
+export PATH="/c/Qt/Qt5.12.11/5.12.11/mingw73_64/bin:$PATH"
+# ① 可复现假设备 hys-01（先启动 Monitor 默认库；可先删 bin/data/monitor.db 或保留旧库）
+./bin/Monitor.exe 9000
+python scripts/fake_alarm_device.py 9000 0.8 1.5     # 固定温度序列 + sensor_fault + 设备阈值事件
+python scripts/alarm_check.py                        # 读 alarms 表核对（Monitor 运行中也可读）
+
+# ② 模拟器 3 节点：规则告警 + 双通道去重 + 确认 + 阈值联动恢复 + 传感器故障事件
+./bin/Simulator.exe --host 127.0.0.1 --port 9000 --nodes 3 --period 1000 --start
+#    Monitor 告警中心看活动告警；设备控制页对 sim-02 下发阈值 40.0 ℃ → 规则告警自动恢复
+#    Simulator 选中 sim-01 点「传感器故障」→ 严重活动告警；「全部确认」；点「恢复传感器」→ 恢复
+#    Simulator 再点一次「传感器故障」保留活动告警，直接关闭 Monitor
+
+# ③ 重启：历史载入 + 遗留活动告警自动关闭
+./bin/Monitor.exe 9000
+python scripts/alarm_check.py
+```
+
+实测记录：
+
+| 检查项 | 结果 |
+|---|---|
+| 迟滞：不误触发 / 不误恢复 / 不重复触发 | 假设备 `hys-01` 温度序列 `34.6 → 34.8 → 35.2 → 36.3 → 34.8 → 34.6 → 34.5 → 34.2`：34.6/34.8 不触发；35.2 触发 `alm-0001`（规则判定 · 警告 · 阈值 35.0 ℃，说明 `温度 35.2 ℃ > 上限 35.0 ℃（回差 0.5 ℃，≤ 34.5 ℃ 恢复）`）；36.3 刷新峰值；34.8、34.6 落在保持区 `(34.5, 35.0]` 不恢复；34.5 一帧恢复（`峰值 36.3 ℃ · 持续时间 3.2 s · 采样 5`、`温度 34.5 ℃ 已回落到恢复阈值 34.5 ℃ 以下（回差 0.5 ℃），自动恢复`）；34.2 不重复触发 —— 全程仅 1 条温度告警 |
+| 设备事件通道（通用） | 1.2 s 后 `sensor_fault active(critical)` → `alm-0002` `hys-01 传感器故障 · 严重 · 来源 设备上报`（当前/峰值/阈值均 `—`）；1.2 s 后 `cleared` → 已恢复，持续 1.2 s |
+| 设备阈值通道（独立建单） | `threshold humi=81.5 active`（此刻规则无湿度告警）→ 独立建单 `alm-0003` `湿度超限 · 警告 · 来源 设备上报`，当前 81.5 % / 阈值 80.0 %；`cleared` → 已恢复，说明 `湿度 50.0 % 回落至恢复阈值 78.0 % 以下（设备上报）`；脚本结束后 `alarm_check.py`：3 条全部「已恢复」，采样数 5 / 1 / 1（截图 `step8_alarm_history_hys01.png`） |
+| 规则告警 + 双通道去重 | 模拟器 3 节点运行，`sim-02` 温度升过 35.0：`[alarm] 触发 alm-0004 sim-02 温度超限 · 警告 · 来源 规则判定 · 当前 35.1 ℃ > 阈值 35.0 ℃`；紧随其后的设备事件被去重：`[alarm] 设备 sim-02 上报 温度 越限与本地规则一致（沿用规则告警，不重复建单）`，库里仍是 4 条（没有第二条 sim-02 温度告警）；活动期间行内 `当前值/峰值/持续` 持续刷新（36.4→36.8→37.2 ℃，最终采样 58） |
+| 告警中心：计数与徽标 | 活动视图 1 行：`活动 / 20:55:13 / sim-02 / 温度超限 / 警告 / 36.8 ℃ / 37.2 ℃ / 35.0 ℃ / 27.1 s / — / — / 规则判定`；胶囊 `活动 1`（红）`未确认 1`（琥珀）`已恢复 3` `累计 4 条`；页签 `告警中心 (1)`；状态栏红徽标 `告警 未确认 1 · 活动 1`（截图 `step8_alarm_active_rule.png`） |
+| 确认（确认选中） | 选中该行点「确认选中」：日志 `[alarm] 确认 alm-0004 sim-02 温度超限（操作员已确认；活动告警继续跟踪，数值回落/设备 cleared 才恢复）`；行变 `已确认`（琥珀）、确认 `20:55:49`、状态仍为活动（`活动 1`、`未确认 0`）；页签恢复 `告警中心`；状态栏变琥珀 `告警 活动 1（均已确认）`；`确认选中`/`全部确认` 置灰（截图 `step8_alarm_acked.png`） |
+| 阈值下发联动规则恢复 | 设备控制页对 `sim-02` 下发阈值 40.0 ℃ / 80.0 % / 1000 ppm：`[cmd] ack ✓ … 成功 11 ms` → `[alarm] 本地规则阈值更新 sim-02：温度 > 40.0 ℃ · 湿度 > 80.0 % · CO₂ > 1000 ppm（回差 0.5 ℃ / 2.0 % / 50 ppm）`；下一帧 34.8 ℃ `≤ 39.5 ℃` → `[alarm] 恢复 alm-0004 sim-02 温度超限 · 峰值 37.2 ℃ · 持续 57.0 s · 温度 34.8 ℃ 已回落到恢复阈值 39.5 ℃ 以下（回差 0.5 ℃），自动恢复`；`alarm_check.py`：`alm-0004` 已恢复、阈值 40.0 ℃、采样 58（截图 `step8_alarm_recovered_after_threshold.png`：告警中心切「全部」并按 `sim-02` 筛选，阈值卡片显示 `sim-02：温度 > 40.0 ℃ …`）；设备侧随后的 `threshold cleared`（阈值 40）只命中 `dev\|` 键，不重复恢复 |
+| 严重告警（设备事件）+ 全部确认 + 恢复 | Simulator 选中 `sim-01` 点「传感器故障」：`[event] sim-01 sensor_fault state=active level=critical · 温度传感器读数异常（故障注入）` → `[alarm] 触发 alm-0005 sim-01 传感器故障 · 严重 · 来源 设备上报`；告警中心活动 1 行（级别 `严重` 红字、来源 `设备上报`），胶囊 `活动 1 / 未确认 1 / 已恢复 4 / 累计 5 条`（截图 `step8_alarm_event_critical.png`）；点「全部确认」→ `[alarm] 确认 alm-0005 …`（20:59:36）、状态栏变琥珀；点「恢复传感器」→ `[event] sim-01 sensor_fault state=cleared level=warning …` → `[alarm] 恢复 alm-0005 sim-01 传感器故障 · 峰值 — · 持续 2 分 03 秒` |
+| 筛选（视图 / 级别 / 设备） | 再点一次「传感器故障」得到 `alm-0006`（活动未确认）；视图切 `仅未确认` + 级别切 `严重` → 只剩 `alm-0006`（截图 `step8_alarm_filter_unacked_critical.png`）；视图切 `已恢复` → 5 条历史；设备筛选 `sim-02` → 仅 `alm-0004` |
+| 重启：历史保留 + 遗留活动告警自动关闭 | 保留 `alm-0006`（活动未确认）时关闭 Monitor，此时 `alarm_check.py`：告警共 6 条（活动 1 / 已恢复 5），`alm-0006` 状态 `活动`；重启 Monitor 后日志 `[alarm] 历史告警：共 6 条；其中 1 条上次未恢复的活动告警已随监控端重启自动关闭`；`alarm_check.py`：`活动 0 / 已恢复 6`，`alm-0006` 恢复时间 `21:01:41`、说明 `温度传感器读数异常（故障注入）（监控端重启，自动关闭）`；告警中心「全部」6 条全部已恢复、胶囊 `活动 0 / 未确认 0 / 已恢复 6 / 累计 6 条`、页签不带计数、状态栏 `告警 无活动 · 已恢复 6`（截图 `step8_restart_history.png`） |
+| 模拟器事件日志格式 | 调试中发现并修复：`NodeSim::evalThresholdEvent` 的日志文案误用 printf 占位符 `%.1f`（`QString::arg` 不识别），会原样打印 `%.1f`；改为 `%2/%3/%4` + `fmtNum()` 后，Simulator 日志为 `sim-02 → event threshold active 31.2 ℃（上限 30 ℃）`、`sim-02 → event threshold cleared 31.9 ℃（恢复阈值 35.5 ℃）`（用临时假监控端下发 `set_threshold` 30 → 36 触发 active/cleared 验证，未入库；截图 `step8_simulator_events.png`） |
+| 入库与遥测无影响 | `python scripts/alarm_check.py`：alarms 6 条（活动 0 / 已确认未恢复 0 / 已恢复 6）与界面一致；`python scripts/db_check.py`：`journal_mode=wal  user_version=2  quick_check=ok`，telemetry 3141 行 / 4 台设备（sim-01/02/03 + 假设备 hys-01 的 9 行遥测），NULL 0/0/0/0，序号异常 0 —— 告警与事件均未写入 telemetry 表 |
+
+界面截图：`docs/screenshots/step8_alarm_history_hys01.png`（假设备 hys-01 三条已恢复：规则 + 设备事件 + 设备阈值）、
+`docs/screenshots/step8_alarm_active_rule.png`（sim-02 规则告警活动未确认）、
+`docs/screenshots/step8_alarm_acked.png`（确认后已确认 / 徽标变琥珀 / 页签计数消失）、
+`docs/screenshots/step8_alarm_recovered_after_threshold.png`（下发阈值 40.0 后自动恢复 + 阈值卡片）、
+`docs/screenshots/step8_alarm_event_critical.png`（设备上报 `sensor_fault` 严重告警）、
+`docs/screenshots/step8_alarm_filter_unacked_critical.png`（视图=仅未确认 + 级别=严重）、
+`docs/screenshots/step8_simulator_events.png`（Simulator：传感器故障开关 + threshold active/cleared 日志）、
+`docs/screenshots/step8_restart_history.png`（重启后 6 条历史、遗留活动告警自动关闭）。
 
 ## 设备控制与命令应答（步骤7）
 
@@ -507,4 +649,5 @@ python scripts/send_test.py                  # 或 python -c 发一条 JSON，�
 
 见 `docs/protocol.md`。要点：一行一个 JSON，`\n` 分帧，`type` + `device_id` 必填，
 `telemetry` 带 `payload`，`cmd`/`ack` 用 `cmd_id` 配对；连接后续报文必须 `device_id` 与 `hello` 一致；
-`telemetry.seq` 逐条 +1 用于丢包统计，12 s 无任何有效报文判离线。
+`telemetry.seq` 逐条 +1 用于丢包统计，12 s 无任何有效报文判离线；
+`event`（步骤8）用于设备主动上报告警：`event` = `threshold` / `sensor_fault` 等，`state` 只能是 `active` / `cleared`，`level` 缺省按 `warning`，`value` / `threshold` 可选（数值），`metric` = `temp` / `humi` / `co2`，`msg` 为说明文本。
